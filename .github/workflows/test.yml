@@ -41,7 +41,8 @@ jobs:
         run: BASH_UNDER_TEST=/bin/bash tests/run.sh
       - name: "tests (as root, so a Proxmox container's path too)"
         if: runner.os == 'Linux'
-        run: sudo -E env PATH="$PATH" tests/run.sh
+        # rustup finds its toolchains under $HOME, which sudo makes /root: name the runner's.
+        run: sudo -E env PATH="$PATH" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" tests/run.sh
       - name: the compiled installer (dash and bash; install.ps1 on pwsh)
         if: runner.os == 'Linux'
         run: SH=dash tests/install.sh && SH=bash tests/install.sh && SH=dash tests/install-real.sh && tests/install-ps1.sh
