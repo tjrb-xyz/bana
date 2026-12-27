@@ -881,8 +881,8 @@ sdx 'sd_args=(workflow_dispatch -C /r -P wid-linux=img -P Wid-MacOS=-self-hosted
 check "sd_inner: images, systemd and linux labels in host mode, a Mac's and skips nowhere; its own job, servers and cache" \
   same "$(tr '\n' ' ' <"$T/out")" "workflow_dispatch -C /r --json --matrix os:x -P wid-linux= -P wid-macos= -P old=-self-hosted -P skipme= -P wid-systemd=-self-hosted -j sd --concurrent-jobs 1 --artifact-server-path /home/runner/.bana/artifacts --artifact-server-addr 127.0.0.1 --cache-server-addr 127.0.0.1 --action-cache-path /home/runner/.cache/act "
 sdx 'sd_args=(workflow_dispatch --matrix os:x --matrix=n:3 -P wid-systemd=); sd_inner sd "$(printf "n:1\nv:a:b c")"; printf "%s\n" "${sd_in[@]}"' >"$T/out"
-check "sd_inner: an entry's own --matrix values, for the run's" same "$(tr '\n' '|' <"$T/out")" \
-  "workflow_dispatch|--matrix|n:1|--matrix|v:a:b c|-P|wid-systemd=-self-hosted|-j|sd|--concurrent-jobs|1|--artifact-server-path|/home/runner/.bana/artifacts|--artifact-server-addr|127.0.0.1|--cache-server-addr|127.0.0.1|--action-cache-path|/home/runner/.cache/act|"
+check "sd_inner: an entry's own --matrix values, for the run's of its keys; the run's of others" same "$(tr '\n' '|' <"$T/out")" \
+  "workflow_dispatch|--matrix|os:x|--matrix|n:1|--matrix|v:a:b c|-P|wid-systemd=-self-hosted|-j|sd|--concurrent-jobs|1|--artifact-server-path|/home/runner/.bana/artifacts|--artifact-server-addr|127.0.0.1|--cache-server-addr|127.0.0.1|--action-cache-path|/home/runner/.cache/act|"
 # sd_pick: an entry's values as act's --matrix takes them, or none it cannot pick.
 for c in '{}|' '{"n":1}|n:1|' '{"os":"ubuntu-24.04","n":-2,"x":true}|os:ubuntu-24.04|n:-2|x:true|' '{"v":"a:b c"}|v:a:b c|'; do
   check "sd_pick: ${c%%|*}" same "$(M=${c%%|*} sdx 'sd_pick "$(printf "sd\tci/sd-1\t%s\t1" "$M")" | tr "\n" "|"' 2>&1)" "${c#*|}"
@@ -908,7 +908,7 @@ sd_run() { # MODE FIRST: the probe, bana's next lines, and sd_after on FIRST as 
   local m=$1 f=$2
   cp "$f" "$FAKE_STATE/t.1"
   : >"$FAKE_STATE/t.2"
-  sdx "$([[ $m == text ]] && echo 'sd_args=("${sd_args[@]:0:11}");')"'
+  sdx "$([[ $m == text ]] && echo 'sd_args=("${sd_args[@]:0:11}");')${SD_PRE:-}"'
     sd_probe "$sd_probe_file" "${sd_args[@]}"; sd_next '"$m"'; sd_after '"$m"' "$FAKE_STATE/t.1" "$FAKE_STATE/t.2"' >"$T/out" 2>"$T/err"
 }
 sd_world
@@ -972,6 +972,22 @@ sd_world
 sed 's/"matrix":{"n":\([12]\)}/"matrix":{"n":{"v":\1}}/' "$FAKE_STATE/fx/probe.jsonl" >"$FAKE_STATE/fx/p2" && mv "$FAKE_STATE/fx/p2" "$FAKE_STATE/fx/probe.jsonl"
 FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$sdfx/first.jsonl" && st=0 || st=$?
 check "sd_after: a matrix bana cannot pick apart runs whole, in one container" same "$st $(inner_jobs) $(grep -c -- '--matrix' "$FAKE_STATE/act.inner")" "0 sd sd2 gated  0"
+# act's --matrix cuts down the needs run again inside too: a need of sd2's with its key n (plan's
+# n: 3) would lose its entries, so sd2 runs whole; one with other keys only is left whole by it,
+# and sd2's entries run alone; of a need the probe has no entry of, bana cannot tell: whole.
+for c in '{"n":3}|sd sd2 gated |0' 'none|sd sd2 gated |0' '{"os":"x"}|sd sd2 sd2 gated |2'; do
+  m=${c%%|*} c=${c#*|}
+  sd_world
+  if [[ $m == none ]]; then
+    grep -v '"jobID":"plan"' "$FAKE_STATE/fx/probe.jsonl" >"$FAKE_STATE/fx/p2"
+  else
+    sed 's/"jobID":"plan","level":"info","matrix":{}/"jobID":"plan","level":"info","matrix":'"$m"'/' "$FAKE_STATE/fx/probe.jsonl" >"$FAKE_STATE/fx/p2"
+  fi
+  mv "$FAKE_STATE/fx/p2" "$FAKE_STATE/fx/probe.jsonl"
+  FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$sdfx/first.jsonl" && st=0 || st=$?
+  check "sd_after: plan's matrix $m: sd2 whole, or each entry alone" same "$st $(inner_jobs)$(grep -c -- '--matrix n:' "$FAKE_STATE/act.inner")" "0 ${c%|*}${c##*|}"
+done
+check "sd_after: plan's matrix, in the probe as written" has "$FAKE_STATE/probe" $'plan\tci/plan \t{"os":"x"}\t0'
 # Behind a job the probe missed (gated: an if: on plan's output), jobs neither act nor the probe
 # placed: a systemd one (gated2) runs in a container too, after gated; a Linux one (lin2) is not
 # run here; one whose runs-on names both kinds (both) is not run here either.
@@ -1008,6 +1024,16 @@ check "sd_after: behind gated: JSON lines" json_lines <"$T/out"
 FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") sd_run text "$sdfx/first.txt" && st=0 || st=$?
 check "sd_after (text): behind gated: gated2 runs, lin2 is not run here" same \
   "$st $(grep -c '^\[ci/gated2\] bana: next, in a systemd container$' "$T/out") $(grep -c '^\[ci/lin2\] bana: not run here: needs gated, a systemd job$' "$T/out")" "0 1 1"
+# A run of one job (-j, the daemon's one-job builds): of the jobs behind gated, only those it
+# needs, and it.
+: >"$FAKE_STATE/act.inner"
+SD_PRE='sd_args+=(-j gated2);' FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$sdfx/first.jsonl" && st=0 || st=$?
+check "sd_after: -j gated2: gated2 runs, behind gated" same "$st $(inner_jobs | tr ' ' '\n' | grep -cx gated2)" "0 1"
+check "sd_after: -j gated2: lin2, which it does not need, is not said" lacks "$T/out" '"jobID":"lin2"'
+check "sd_after: -j gated2: nor both" lacks "$T/out" '"jobID":"both"'
+: >"$FAKE_STATE/act.inner"
+SD_PRE='sd_args+=(--job=sd);' FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$sdfx/first.jsonl" && st=0 || st=$?
+check "sd_after: --job=sd: nothing behind gated" same "$st $(inner_jobs | tr ' ' '\n' | grep -cx gated2) $(grep -c '"jobID":"lin2"' "$T/out")" "0 0 0"
 # A need act skips in the container for want of a place there (a job of this machine's own, as
 # a Mac's runs in act's host mode): the systemd job is not run here, and says why.
 sd_world

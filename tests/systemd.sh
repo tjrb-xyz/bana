@@ -467,6 +467,44 @@ check "more: a Mac's job in host mode: sdh, which needs it, is not run here, and
   "– sdh: not run here (needs mac, which runs on this machine itself, not in a container)"
 check "more, network none: the count" grep -q '^6 passed, 2 not run here · ' "$T/more.out"
 check "more, network none: no container left" same "$(docker ps -a --format '{{.Names}}' | grep '^bana-systemd-test-ci' || true)" ""
+# A run of one job (-j): of the jobs behind gated, only those gated2 needs, and it.
+env HOME="$T/hand/home" PATH="$T/hand/bin:$PATH" BANA_SYSTEMD_ACT="$act" CARGO_TARGET_DIR="$T/none" BANA_WORKFLOW=more.yml \
+  "${BASH_UNDER_TEST:-bash}" "$here/../bin/bana" ci -j gated2 >"$T/more.out" 2>&1 && st=0 || st=$?
+check "more -j gated2: passes, gated2 in its container" same "$st $(grep -cx '✓ gated2' "$T/more.out")" "0 1"
+check "more -j gated2: lin2, which it does not need, is not said" lacks "$T/more.out" "lin2"
+check "more -j gated2: nor m" lacks "$T/more.out" "m-1"
+# mx.yml: a systemd matrix (mb, n: 1, 2) that needs a Linux matrix of the same key (build, n: 3, 4).
+# act's --matrix n:1 would cut build's entries down too, inside: mb's entries run in one container,
+# as act runs them, each after both of build's.
+cat >.github/workflows/mx.yml <<'EOF2'
+name: mx
+on: workflow_dispatch
+jobs:
+  build:
+    strategy:
+      matrix:
+        n: [3, 4]
+    runs-on: [self-hosted, test-ci-linux]
+    steps:
+      - run: echo "build${{ matrix.n }} ran"
+  mb:
+    needs: build
+    strategy:
+      matrix:
+        n: [1, 2]
+    runs-on: [self-hosted, test-ci-systemd]
+    steps:
+      - run: echo "mb${{ matrix.n }} ran"
+EOF2
+git add -A
+git -c user.name=t -c user.email=t@t commit -q -m mx
+env HOME="$T/hand/home" PATH="$T/hand/bin:$PATH" BANA_SYSTEMD_ACT="$act" CARGO_TARGET_DIR="$T/none" BANA_WORKFLOW=mx.yml \
+  "${BASH_UNDER_TEST:-bash}" "$here/../bin/bana" ci >"$T/mx.out" 2>&1 && st=0 || st=$?
+check "mx: passes, mb's two entries" same "$st $(grep -cxE '✓ mb-[12]' "$T/mx.out")" "0 2"
+check "mx: each ran" same "$(grep -cE '\| mb[12] ran' "$ci/last.log")" 2
+check "mx: build's two entries, run again inside for them, both" same "$(grep -cE '\| build[34] ran' "$ci/last.systemd.log")" 2
+check "mx: the count" grep -q '^4 passed · ' "$T/mx.out"
+check "mx: no container left" same "$(docker ps -a --format '{{.Names}}' | grep '^bana-systemd-test-ci' || true)" ""
 cd "$p"
 
 # ---- bana split's runner: the same, on GitHub's side (bana.yml's runner.sh, as rendered) ---------

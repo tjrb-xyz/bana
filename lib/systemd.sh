@@ -287,13 +287,16 @@ sd_after() { # MODE OUT...
 # nothing of them (a need of theirs had no result there) and the probe skipped them (an if: on
 # a need's outputs, below them). In act -l's order, so after their needs: one whose runs-on names
 # a systemd label and no other the run maps (sd_runs_on) runs in a container of its own too; any
-# other is not run here. Uses sd_after's locals; its status: the first failure's.
+# other is not run here. Of a run of one job (-j), only the jobs that one needs, and it.
+# Uses sd_after's locals; its status: the first failure's.
 sd_behind() {
-  local id nm e x cl rc s=0 probed
+  local id nm e x cl rc s=0 probed wanted
   probed=" $(awk -F'\t' '!($1 in s) { s[$1]; printf "%s ", $1 }' "$f")"
+  wanted=$(sd_wanted)
   while IFS=$'\t' read -r id nm; do
     [[ -z ${sd_stop:-} ]] || break
     [[ $printed != *" $id "* && $probed != *" $id "* && $ids != *" $id "* ]] || continue
+    [[ -z $wanted || $wanted == *" $id "* ]] || continue
     cl=$(sd_closure "$id")
     x=$(sd_first_of "$cl" "$id" "$started")
     [[ -n $x ]] || continue
@@ -317,6 +320,23 @@ sd_behind() {
     [[ -z $sd_away ]] || unplaced="$unplaced$id "
   done < <(sd_listed)
   return "$s"
+}
+# The jobs of a run of one job (sd_args' -j, act's: the job and the jobs it needs, all the way
+# down), " a b ", or nothing when the run has no -j (all of them). None: act -l listed none.
+sd_wanted() {
+  local i js=() j w=' '
+  for ((i = 0; i < ${#sd_args[@]}; i++)); do
+    case ${sd_args[i]} in
+    -j | --job) i=$((i + 1)); js+=("${sd_args[i]:-}") ;;
+    --job=*) js+=("${sd_args[i]#*=}") ;;
+    -j?*) js+=("${sd_args[i]#-j}") ;;
+    esac
+  done
+  ((${#js[@]})) || return 0
+  for j in "${js[@]}"; do
+    w="$w$(sd_closure "$j" | tr '\n' ' ')"
+  done
+  printf '%s\n' "$w"
 }
 # The first line of LINES, but ID, in SET (" a b "), or nothing.
 sd_first_of() { # LINES ID SET
@@ -375,8 +395,8 @@ sd_runs_on() { # ID
 # ID in systemd containers: each of its entries (the probe's) in one of its own, one after the
 # other, act's --matrix picking it by its values (sd_pick); all of them in one when bana cannot
 # pick each alone (a value that is not a plain string, a whole number or a boolean; no values, as
-# act's text names an entry it skipped; two entries no key tells apart: sd_alone). Its status:
-# the first failure's.
+# act's text names an entry it skipped; two entries no key tells apart: sd_alone; a job it needs
+# that the picks would cut down too: sd_spared). Its status: the first failure's.
 sd_one() { # MODE ID
   local mode=$1 id=$2 st=0 rc e p picks='' es=()
   while IFS= read -r e; do es+=("$e"); done < <(awk -F'\t' -v id="$id" '$1 == id' "$sd_probe_file")
@@ -386,6 +406,7 @@ sd_one() { # MODE ID
       picks="$picks$(printf '%s' "$p" | tr '\n' '\t')"$'\n'
     done
     ((${#es[@]} == 0)) || printf '%s' "$picks" | sd_alone || es=()
+    ((${#es[@]} == 0)) || sd_spared "$id" "$picks" || es=()
   else
     es=()
   fi
@@ -413,6 +434,22 @@ sd_alone() {
         if (!d) exit 1
       }
     }'
+}
+# Whether act's --matrix with the keys of PICKS (sd_alone's lines) leaves whole each job ID needs,
+# all the way down: act cuts down every job's entries by the values given, its needs' too, so none
+# may have one of those keys (in the probe's entries). Of a need the probe has no entry of, bana
+# cannot tell, nor when act -l lists nothing.
+sd_spared() { # ID PICKS
+  local cl
+  cl=$(sd_closure "$1" | tr '\n' ' ')
+  awk -F'\t' -v id="$1" -v cl="$cl" -v picks="$(printf '%s' "$2" | tr '\n' '\t')" -v q='"' '
+    BEGIN { n = split(picks, p, "\t"); for (i = 1; i <= n; i++) if ((c = index(p[i], ":")) > 1) keys[substr(p[i], 1, c - 1)] }
+    { probed[$1]; for (k in keys) if (index($3, q k q ":")) cut[$1] }
+    END {
+      n = split(cl, js, " ")
+      for (i = 1; i <= n; i++) { if (js[i] == id) me = 1; else if (!(js[i] in probed) || (js[i] in cut)) exit 1 }
+      exit !me
+    }' "$sd_probe_file"
 }
 # act's --matrix values for ENTRY (a line of the probe's), K:V a line each, from its matrix as
 # act wrote it (act matches each as fmt's %v writes the value); fails for a value it cannot.
@@ -519,7 +556,7 @@ sd_gitdir() {
 # other (a Mac's, skip) to no place. Its artifact and cache servers listen on the container's
 # loopback, which its jobs (host mode) reach on any network, none too, and no other container.
 sd_inner() { # ID [PICK]
-  local i a l v pl=() mx=()
+  local i a l v ks pl=() mx=() rmx=()
   sd_in=()
   for ((i = 0; i < ${#sd_args[@]}; i++)); do
     a=${sd_args[i]}
@@ -528,15 +565,21 @@ sd_inner() { # ID [PICK]
     -P=* | --platform=*) pl+=("${a#*=}"); continue ;;
     -P?*) pl+=("${a#-P}"); continue ;;
     --matrix) i=$((i + 1)); mx+=(--matrix "${sd_args[i]:-}"); continue ;;
-    --matrix=*) mx+=("$a"); continue ;;
+    --matrix=*) mx+=(--matrix "${a#*=}"); continue ;;
     -j | --job | --container-options | --network | --artifact-server-path | --action-cache-path | --artifact-server-addr | --cache-server-addr) i=$((i + 1)); continue ;;
     -j?* | --job=* | --container-options=* | --network=* | --artifact-server-path=* | --action-cache-path=* | --artifact-server-addr=* | --cache-server-addr=* | --rm | --rm=*) continue ;;
     esac
     sd_in+=("$a")
   done
-  # An entry's own values, or the run's --matrix (the probe's entries are those it picked).
+  # The run's --matrix (the probe's entries are those it picked), but for an entry's own keys,
+  # its own values: the jobs it needs (sd_spared: none has those keys) are cut down as in the run.
   if [[ -n ${2:-} ]]; then
+    ks=$'\n'$(printf '%s\n' "$2" | sed 's/:.*//')$'\n'
+    rmx=(${mx[@]+"${mx[@]}"})
     mx=()
+    for ((i = 1; i < ${#rmx[@]}; i += 2)); do
+      [[ $ks == *$'\n'"${rmx[i]%%:*}"$'\n'* ]] || mx+=(--matrix "${rmx[i]}")
+    done
     while IFS= read -r a; do mx+=(--matrix "$a"); done <<<"$2"
   fi
   sd_in+=(${mx[@]+"${mx[@]}"})

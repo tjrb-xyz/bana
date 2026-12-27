@@ -191,7 +191,9 @@ A job that runs `systemctl --user`, `loginctl` or a user service needs systemd, 
 Give it `runs-on: [self-hosted, <prefix>-systemd]` (or `act.platform.<label> = systemd` for a label of your
 own; `act.platform.<prefix>-systemd = skip` opts out). bana ci runs act first, which skips those jobs, then
 each of them in a fresh container of `act.image` whose PID 1 is systemd, one after the other, and each entry of
-a matrix in one of its own (act's `--matrix` picks it; on GitHub each job has a machine of its own). A systemd
+a matrix in one of its own (act's `--matrix` picks it; on GitHub each job has a machine of its own), unless a
+job it needs has a matrix with one of those keys, which `--matrix` would cut down too: then all of them in one,
+as act runs them. A systemd
 job whose `if:` reads a need's outputs, which act's dry run cannot see, runs too, and so does one behind it whose
 `runs-on` names `<prefix>-systemd`; one whose need failed is skipped, as act skips any job then. Inside, act runs
 the job in host mode as `runner`, your uid (1001 for root), with passwordless sudo, lingering, its systemd user
