@@ -1078,6 +1078,8 @@ check "pause: nothing posted for it" same "$(P=two posts "$t2")" ""
 m=$(P=two api /builds -X POST -H 'content-type: application/json' -d '{"ref":"main","tier":"nightly"}' | jq_ 'j["build"]')
 P=two until_ok 300 "two's Run now" ended "$m"
 check "pause: Run now builds while paused" same "$(P=two row_of "$m")" "manual $t2 success"
+# The runner names why it waits when it next looks, after the Run now's build ends.
+P=two until_ok 30 "the push waiting again, paused" gives "$t2|paused" head_of
 check "pause: the push still waits" same "$(P=two head_of)" "$t2|paused"
 pb=$(P=two ids_of "$t2" push)
 check "pause: never built" same "$(P=two row_of "$pb")" "push $t2 queued"
