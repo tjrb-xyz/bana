@@ -1020,7 +1020,7 @@ check "ci systemd: by hand, no label" lacks "$T/sd-run" "--label"
 check "ci systemd: named for the project" has "$T/sd-run" "--name bana-systemd-wid "
 check "ci systemd: mounts: the Linux act, act's cache and the checkout, read-only, nothing else" same \
   "$(awk 'p == "-v" { print } { p = $0 }' "$FAKE_STATE/docker.run" | sort -u | tr '\n' ' ')" \
-  "$(printf '%s\n' "$FAKE_STATE/act-linux:/bana/bin/act:ro" "$HOME/.cache/act:/bana/in/cache:ro" "$PWD:$PWD:ro" | sort | tr '\n' ' ')"
+  "$(printf '%s\n' "$FAKE_STATE/act-linux:/bana/bin/act:ro" "$HOME/.cache/act:/bana/in/cache:ro" "$(pwd -P):$(pwd -P):ro" | sort | tr '\n' ' ')" # bana ci mounts the checkout as pwd -P names it (/private/var on a Mac)
 check "ci systemd: nothing more in docker run" sd_nothing_more "$FAKE_STATE/docker.run"
 a=" $(head -1 "$FAKE_STATE/act.inner") "
 check "ci systemd: the inner -P: systemd, linux and image labels host mode; Mac's and skips none" bash -c \
@@ -1095,9 +1095,9 @@ check "daemon ci systemd: labelled with the daemon's prefix, not bana.conf's" ha
 check "daemon ci systemd: and named for it" has "$FAKE_STATE/docker.run" "bana-systemd-other"
 check "daemon ci systemd: mounts: the Linux act, the daemon's act cache and the checkout, nothing else" same \
   "$(awk 'p == "-v" { print } { p = $0 }' "$FAKE_STATE/docker.run" | sort -u | tr '\n' ' ')" \
-  "$(printf '%s\n' "$FAKE_STATE/act-linux:/bana/bin/act:ro" "$T/w/cache:/bana/in/cache:ro" "$src:$src:ro" | sort | tr '\n' ' ')"
+  "$(printf '%s\n' "$FAKE_STATE/act-linux:/bana/bin/act:ro" "$T/w/cache:/bana/in/cache:ro" "$(cd "$src" && pwd -P):$(cd "$src" && pwd -P):ro" | sort | tr '\n' ' ')"
 check "daemon ci systemd: the event, secrets and vars go in as copies" same \
-  "$(grep -o 'docker cp -L [^ ]*' "$FAKE_LOG" | sort -u | sed 's/^docker cp -L //' | tr '\n' ' ')" "$T/w/build/event.json $T/w/build/secrets $T/w/vars "
+  "$(grep -o 'docker cp -L [^ ]*' "$FAKE_LOG" | sort -u | sed 's/^docker cp -L //' | tr '\n' ' ')" "$(printf '%s\n' "$(cd "$T/w/build" && pwd -P)/event.json" "$(cd "$T/w/build" && pwd -P)/secrets" "$T/w/vars" | sort | tr '\n' ' ')"
 check "daemon ci systemd: the inner act: no label, network, server path or --rm of the daemon's" bash -c \
   "! grep -qE -- '--container-options|--network|artifact-server-path artifacts|--rm|-P wid-systemd=( |$)' <(head -1 '$FAKE_STATE/act.inner')"
 check "daemon ci systemd: the inner act: offline, its own server path and cache" bash -c \
@@ -2483,7 +2483,7 @@ check "prebuilt: bana version, with the daemon on another" same "$(FAKE_VERSION=
 fake_manager 0.0.1
 bash "$T/w/b/bana" daemon install --no-open >"$T/out" 2>&1 || true
 check "prebuilt: a bana-manager of another version is refused" has "$T/out" \
-  "$r/bin/bana-manager is not bana $V's bana-manager (it says '0.0.1'): install this release again (its install.sh --force)"
+  "$(cd "$r" && pwd -P)/bin/bana-manager is not bana $V's bana-manager (it says '0.0.1'): install this release again (its install.sh --force)" # a release's bana names its root by pwd -P
 check "prebuilt: and the snapshot keeps the one before" same "$("$m/bana-manager" version)" "$V"
 fake_manager "$V"
 rm -f "$p/receipt"
