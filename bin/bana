@@ -65,6 +65,7 @@
 #   bana version             this bana (a release's, or a checkout's commit), and the daemon's if other
 #   bana upgrade [vX.Y.Z] [--check] [--now] [--yes]   the newest release (or this one), the daemon
 #                            first; a downgrade asks (bana upgrade help)
+#   bana upgrade --auto [on|off]   whether the daemon does that by itself (it does, between two builds)
 #
 # Settings come from bana.conf (or .github/bana.conf) in your repository, or in the
 # checkout BANA_PROJECT_ROOT names; any key can be overridden by BANA_<KEY> in the

@@ -94,7 +94,8 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
     <span class="muted" id="updated"></span>
   </header>
   <p class="error" id="fatal" hidden></p>
-  <p id="upgrade" hidden>bana <a id="upgrade-link" href="#" target="_blank" rel="noopener"></a> is out (this daemon runs <span id="upgrade-runs"></span>): run <code>bana upgrade</code></p>
+  <p id="upgrade" hidden>bana <a id="upgrade-link" href="#" target="_blank" rel="noopener"></a> is out (this daemon runs <span id="upgrade-runs"></span>): <span id="upgrade-note"></span><span id="upgrade-hand">run <code>bana upgrade</code></span></p>
+  <p id="upgraded" hidden></p>
 
   <section id="ci" hidden>
     <h2>Local CI</h2>
@@ -291,14 +292,20 @@ const noToken = () => daemon
 const $ = (id) => document.getElementById(id);
 const chip = (l) => `<span class="chip${/^usb-/.test(l) ? " hw" : ""}">${esc(l)}</span>`;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-// A newer bana (the health's or a summary's "latest"): one line under the header.
+// A newer bana (the health's or a summary's "latest"), and what bana does about it; else, for a
+// day, that it updated itself: one line under the header.
 let runs = "";
 function showLatest(o) {
   $("upgrade").hidden = !o.latest;
+  const u = o.upgraded, fresh = !o.latest && u && Date.now() / 1000 - u.at < 86400;
+  const old = u && runs && u.to !== "v" + runs; // this page is from before
+  show("upgraded", fresh || old ? `bana updated itself to ${u.to} (was ${u.from})${old ? ": reload this page" : ""}` : "");
   if (!o.latest) return;
   $("upgrade-link").textContent = o.latest;
   $("upgrade-link").href = o.latest_url;
   $("upgrade-runs").textContent = runs;
+  $("upgrade-note").textContent = o.latest_note || "";
+  $("upgrade-hand").hidden = !!o.latest_note;
 }
 function show(id, text) { const el = $(id); el.hidden = !text; el.textContent = text || ""; }
 
