@@ -442,6 +442,11 @@ split_lint() { # FILE
   awk -v q="'" -v flags="$split_sd_flags" -v mount="$split_sd_mount" '
     function bad(why) { print why; n++ }
     function ind(s) { match(s, /^ */); return RLENGTH }
+    # A -v, its dash quoted or not; and the mounts sd_up makes, as it writes them.
+    BEGIN {
+      vflag = "[ \t(][\"" q "]?-[A-Za-z]*v"
+      mounts["\"$1:$1:ro\""]; mounts["\"$bin:/bana/bin/act:ro\""]; mounts["\"$x:/bana/in/cache/${x##*/}:ro\""]
+    }
     # The word a -v takes, as written after it: the next one, after =, or glued to it; quotes kept.
     function arg(r,   c, e) {
       if (r ~ /^[ \t]/) sub(/^[ \t]+/, "", r)
@@ -459,19 +464,21 @@ split_lint() { # FILE
       else if (t ~ /--security-opt|--cgroupns/) bad("line " NR ": --security-opt or --cgroupns, outside the systemd container'"'"'s flags")
       else if (index(t, "sd_run_flags") && !index(t, "\"${sd_run_flags[@]}\"")) bad("line " NR ": sd_run_flags, other than bana'"'"'s")
       if (index(t, "sd_mounts+=(") == 1 && t != mount) bad("line " NR ": a mount, other than read-only as it is")
-      # Every -v, however written (-v X, -v=X, -vX, -v"X", -dv X), mounts a path bana names in a
-      # variable, read-only: -v "$NAME...:ro". (awk -v NAME=VALUE, command -v and tar -tvf
-      # mount nothing.)
+      # Every -v, however written (-v X, -v=X, -vX, -v"X", "-v" X, -dv X), is one of the mounts
+      # sd_up writes, word for word. (awk -v NAME=VALUE, command -v and tar -tvf mount nothing.)
       r = " " t
-      while (match(r, /[ \t(]-[A-Za-z]*v/)) {
-        before = substr(r, 1, RSTART); r = substr(r, RSTART + RLENGTH)
+      while (match(r, vflag)) {
+        before = substr(r, 1, RSTART); c = substr(r, RSTART + 1, 1); r = substr(r, RSTART + RLENGTH)
+        if ((c == "\"" || c == q) && substr(r, 1, 1) == c) r = substr(r, 2)
         v = arg(r); u = v; gsub(/"/, "", u); gsub(q, "", u)
         if (before ~ /(^|[ \t(])(command|tar)[ \t]+$/ || u ~ /^[A-Za-z_][A-Za-z0-9_]*=/) continue
         if (u !~ /:ro$/) bad("line " NR ": a mount, not read-only: " u)
-        else if (v !~ /^"\$/) bad("line " NR ": a mount of a path bana does not name: " u)
+        else if (!(v in mounts)) bad("line " NR ": a mount, other than bana'"'"'s: " u)
       }
-      if (match(t, /--privileged|--cap-add|docker\.sock([^e]|$)|--pid|--ipc|--uts|--userns|--device|--volumes-from|--volume|--mount|--net([ \t=]|$)|--network[ \t=]+["'"'"']?(host|container)|--cgroupns=host|=unconfined/))
-        bad("line " NR ": " substr(t, RSTART, RLENGTH) ": more than the systemd container has")
+      # Flags however quoted ("--network" host is --network host).
+      tq = t; gsub(/"/, "", tq); gsub(q, "", tq)
+      if (match(tq, /--privileged|--cap-add|docker\.sock([^e]|$)|--pid|--ipc|--uts|--userns|--device|--volumes-from|--volume|--mount|--net([ \t=]|$)|--network[ \t=]+(host|container)|--cgroupns=host|=unconfined/))
+        bad("line " NR ": " substr(tq, RSTART, RLENGTH) ": more than the systemd container has")
       if (t ~ /^split_sysd_image=/) {
         v = t; sub(/^split_sysd_image=/, "", v); gsub(q, "", v); h = v; sub(/^.*@sha256:/, "", h)
         if (index(v, "@sha256:") == 0 || length(h) != 64 || h !~ /^[0-9a-f]+$/) bad("line " NR ": split_sysd_image=" v ": an image pinned by digest only")

@@ -154,11 +154,12 @@ its needs), and says so. The container:
 So it is the boundary act's Linux job containers already have, in which the private code runs as root on
 that runner, with systemd as PID 1 and a writable view of its own cgroup subtree added. `bana split lint`
 checks the container's flags line word for word (and that nothing adds to it), that its one mount helper is
-read-only, that every `-v`, however it is written (`-v X`, `-vX`, `-v=X`, `-dv X`), mounts a path bana names in a
-variable, read-only, and refuses `--privileged`, `--cap-add`, a Docker socket, `--pid`, `--ipc`, `--uts`,
+read-only, that every `-v` (`-v X`, `-vX`, `-v=X`, `"-v" X`, `-dv X`) is one of the three mounts `sd_up` writes,
+word for word, and refuses, however quoted, `--privileged`, `--cap-add`, a Docker socket, `--pid`, `--ipc`, `--uts`,
 `--userns`, `--device`, `--volumes-from`, `--volume`, `--mount`, `--net`, the runner's or another container's
 network, `--cgroupns=host`, `unconfined`, and `--security-opt` or `--cgroupns` anywhere else; `split_sysd_image`
-must be pinned by digest. A systemd job's act runs beside the job's code, which can write lines in act's shape
+must be pinned by digest. The lint is a second check: what bana dispatches is the bana.yml it rendered, by its
+hash. A systemd job's act runs beside the job's code, which can write lines in act's shape
 into its output: the console and the summary print only ids, act's own words for results (else `?`) and whole
 seconds, and a line of another shape prints nothing. On cgroup v1 (not GitHub's runners), root in the container
 can raise limits on its own cgroup: limits bana does not set.
