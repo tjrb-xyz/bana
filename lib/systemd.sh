@@ -877,12 +877,19 @@ sd_down() { # NAME
 
 # PID's exit status, also when a signal bash traps ends wait early (bash 3.2 has no wait -n).
 sd_wait() { # PID
-  local st=0
+  local st=0 s
   wait "$1" || st=$?
   while kill -0 "$1" 2>/dev/null; do
     st=0
     wait "$1" || st=$?
   done
+  # A signal bash traps ends a wait early (128+N), and PID may end during the trap: its own
+  # status, unless that wait had it (then this one finds no child: 127).
+  if ((st > 128)); then
+    s=0
+    wait "$1" 2>/dev/null || s=$?
+    ((s == 127)) || st=$s
+  fi
   return "$st"
 }
 # Until each FILE's reader has ended (FILE.done), 5 seconds at most.
