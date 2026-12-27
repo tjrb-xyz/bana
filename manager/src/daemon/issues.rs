@@ -695,6 +695,10 @@ printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"tot
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
+        // The owner's name on commit_fix's commits.
+        for (k, v) in [("user.name", "Ada"), ("user.email", "ada@example.com")] {
+            git(p.checkout(), &["config", k, v]);
+        }
         let mut s = p.settings(&format!(
             "checkout = {}\nclaude = {}\nissue.label = claude\n",
             p.checkout().display(),
