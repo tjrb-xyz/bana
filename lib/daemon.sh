@@ -325,7 +325,7 @@ d_snapshot() { # DIR BIN
   local f
   d_put "$2" "$1/bana-manager" 755
   d_put "$bana_root/bin/bana" "$1/bin/bana" 755
-  for f in "$bana_root"/lib/*.sh "$bana_root"/lib/install.*.in; do d_put "$f" "$1/lib/$(basename "$f")" 644; done
+  for f in "$bana_root"/lib/*.sh "$bana_root"/lib/*.awk "$bana_root"/lib/install.*.in; do d_put "$f" "$1/lib/$(basename "$f")" 644; done
 }
 
 # The daemon's own clone of the project: made from your checkout (quick), then pointed at GitHub.
@@ -383,12 +383,12 @@ d_write_keys() { # FILE
 # daemon.d/settings, in DIR: the machine's keys (another is an error there). A release
 # writes only keys its own bana-manager reads.
 d_write_machine() { # DIR PORT TRAY GH
-  local k prog login b c=${BANA_COMMAND:-}
+  local k prog login b cmd=${BANA_COMMAND:-}
   # A release's own command, which the daemon updates itself with (install.sh's hook names
   # the one it links next). None for a checkout's daemon: git updates that.
-  if [[ -z $c && $(bana_kind) == release ]]; then
-    c=$(sed -n 's/^bin=//p' "$bana_root/../receipt" | head -1)
-    c=${c:+$c/bana}
+  if [[ -z $cmd && $(bana_kind) == release ]]; then
+    cmd=$(sed -n 's/^bin=//p' "$bana_root/../receipt" | head -1)
+    cmd=${cmd:+$cmd/bana}
   fi
   login=$(gh api user --jq .login 2>/dev/null || true)
   # The bana commit the snapshot is of (a fix's brief names it): a checkout's or a
@@ -411,7 +411,7 @@ d_write_machine() { # DIR PORT TRAY GH
     done
     echo "script = $d_dir/bin/bana"
     [[ -z $b ]] || echo "bana_commit = $b"
-    [[ -z $c ]] || echo "command = $c"
+    [[ -z $cmd ]] || echo "command = $cmd"
   } | d_write "$1/settings"
 }
 
@@ -976,14 +976,17 @@ d_status_project() { # PORT PROJECT
   [[ -z $v || $v == null ]] || echo "  statuses: $v ($(d_val "$flat" watcher.unposted) not posted)"
   v=$(d_val "$flat" watcher.label_error)
   [[ -z $v || $v == null ]] || echo "  labels: $v"
+  # A one-job build (Run JOB… on the page) says its job: " · job JOB".
   v=$(d_val "$flat" running.id)
   if [[ -n $v ]]; then
-    echo "  running: #$v $(d_val "$flat" running.ref) ($(d_val "$flat" running.tier), $(d_ago "$(d_val "$flat" running.elapsed)")): $(d_text "$flat" running.description)"
+    h=$(d_val "$flat" running.job)
+    echo "  running: #$v $(d_val "$flat" running.ref)${h:+ · job $h} ($(d_val "$flat" running.tier), $(d_ago "$(d_val "$flat" running.elapsed)")): $(d_text "$flat" running.description)"
   else
     echo "  running: nothing"
   fi
   v=$(d_val "$flat" 'queue.#')
-  [[ ${v:-0} == 0 ]] || echo "  queued: $v (next: #$(d_val "$flat" queue.0.id) $(d_val "$flat" queue.0.ref))"
+  h=$(d_val "$flat" queue.0.job)
+  [[ ${v:-0} == 0 ]] || echo "  queued: $v (next: #$(d_val "$flat" queue.0.id) $(d_val "$flat" queue.0.ref)${h:+ · job $h})"
   v=$(d_val "$flat" last.id)
   [[ -z $v ]] || echo "  last: #$v $(d_val "$flat" last.ref) $(d_val "$flat" last.state): $(d_text "$flat" last.description)"
   # The release bana asks about (Linux has no menu bar: this line is the ask there).
