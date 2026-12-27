@@ -216,8 +216,8 @@ pub async fn run(command: &Path, tag: &str, m: &Machine, from: &str) -> String {
     if let Ok(r) = std::env::var("BANA_RELEASES") {
         env.push(("BANA_RELEASES".into(), r));
     }
-    // systemd sets INVOCATION_ID for what a unit runs.
-    let mut run = if cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some() {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let mut run = if cgroup.contains("/bana.service") {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--collect", "--quiet", "--wait"]);
         c.args(env.iter().map(|(k, v)| format!("--setenv={k}={v}")));
@@ -396,7 +396,7 @@ mod tests {
         let h = home("run");
         let bana = h.join("bana");
         let script = "#!/bin/sh\nexec >\"$BANA_UPGRADE_LOG\"\n\
-            echo \"$* $PATH $BANA_HOME $(($(ps -o sid= -p $$))) $$\" >\"$BANA_HOME/ran\"\n\
+            echo \"$* $PATH $BANA_HOME $(ps -o pgid= -p $$) $$\" >\"$BANA_HOME/ran\"\n\
             echo 'could not download it: nothing changed'\n\
             echo 'bana installer: the pre-install hook failed; nothing changed'\nexit 1\n";
         std::fs::write(&bana, script).unwrap();
@@ -413,8 +413,7 @@ mod tests {
         let ran: Vec<&str> = ran.split_whitespace().collect();
         let home = h.display().to_string();
         assert_eq!(ran[..4], ["upgrade", "v0.2.0", "/usr/bin:/bin", &home]);
-        // macOS's ps has no sid: 0 there.
-        assert!(ran[4] == ran[5] || cfg!(target_os = "macos"), "{ran:?}");
+        assert_eq!(ran[4], ran[5], "it leads its own process group: {ran:?}");
         // The daemon after it, when it is that version, did it itself.
         let a = upgraded(&h, "0.2.0").unwrap();
         assert_eq!((a.tag.as_str(), a.from.as_str()), ("v0.2.0", "0.1.0"));
