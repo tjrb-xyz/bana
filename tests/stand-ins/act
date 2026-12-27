@@ -27,21 +27,21 @@ case " $* " in
   [ -z "${FAKE_ACT_PROBE:-}" ] || printf '%s\n' "$FAKE_ACT_PROBE"
   exit "${FAKE_ACT_PROBE_EXIT:-0}" ;;
 esac
-# In a systemd container (tests/stand-ins/docker, FAKE_IN_CONTAINER): its arguments in act.inner,
-# its environment in act.inner.env; FAKE_ACT_OUT_SYSD on stdout, FAKE_ACT_ERR_SYSD on stderr,
-# then FAKE_ACT_SLEEP_SYSD seconds, and FAKE_ACT_EXIT_SYSD. FAKE_ACT_INT (or FAKE_ACT_INT_SYSD,
-# for this act only) as below; FAKE_ACT_INT_SYSD=2: the first SIGINT is noted (int in
-# act.inner.int) and act goes on, the second ends it, as act's force stop does.
-# FAKE_ACT_LATE as below, too.
+# In a systemd container (tests/stand-ins/docker, FAKE_IN_CONTAINER): its environment in
+# act.inner.env, then its arguments in act.inner (once that is there, a SIGINT finds its trap);
+# FAKE_ACT_OUT_SYSD on stdout, FAKE_ACT_ERR_SYSD on stderr, then FAKE_ACT_SLEEP_SYSD seconds,
+# and FAKE_ACT_EXIT_SYSD. FAKE_ACT_INT (or FAKE_ACT_INT_SYSD, for this act only) as below;
+# FAKE_ACT_INT_SYSD=2: the first SIGINT is noted (int in act.inner.int) and act goes on, the
+# second ends it, as act's force stop does. FAKE_ACT_LATE as below, too.
 if [ -n "${FAKE_IN_CONTAINER:-}" ]; then
-  echo "$*" >>"$FAKE_STATE/act.inner"
-  env >"$FAKE_STATE/act.inner.env"
   n=0 s=''
   case ${FAKE_ACT_INT_SYSD:-${FAKE_ACT_INT:-}} in
   '') ;;
   2) trap 'n=$((n + 1)); echo int >>"$FAKE_STATE/act.inner.int"; [ "$n" -lt 2 ] || { kill "$s" 2>/dev/null; echo "act: forced to stop, in its container"; exit 1; }' INT ;;
   *) trap 'kill "$s" 2>/dev/null; sleep 0.2; echo "act: interrupted, in its container"; echo int >>"$FAKE_STATE/act.inner.int"; exit 1' INT ;;
   esac
+  env >"$FAKE_STATE/act.inner.env"
+  echo "$*" >>"$FAKE_STATE/act.inner"
   [ -z "${FAKE_ACT_OUT_SYSD:-}" ] || printf '%s\n' "$FAKE_ACT_OUT_SYSD"
   [ -z "${FAKE_ACT_ERR_SYSD:-}" ] || printf '%s\n' "$FAKE_ACT_ERR_SYSD" >&2
   if [ -n "${FAKE_ACT_SLEEP_SYSD:-}" ]; then
