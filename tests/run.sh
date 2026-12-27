@@ -1339,7 +1339,7 @@ rm -f "$FAKE_STATE/act.inner" "$FAKE_STATE/act.inner.int"
 FAKE_ACT_INT_SYSD=2 FAKE_ACT_SLEEP_SYSD=30 FAKE_ACT_OUT=$(cat "$sdfx/first.jsonl") FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") \
   BANA_PROJECT_ROOT=$src BANA_ACT_LOCKED=1 sdci --bg "${own_group[@]}" bash "$bana" ci quick --event event.json -- "${daemon_flags[@]}" >"$T/out" 2>"$T/err" &
 p=$!
-until_there "$FAKE_STATE/ctr/bana-systemd-other/act.pid"
+until_there "$FAKE_STATE/act.inner"
 kill -INT "$p"
 until_there "$FAKE_STATE/act.inner.int"
 kill -TERM "$p"
@@ -1370,7 +1370,7 @@ rm -rf "$ci" "$FAKE_STATE/act.inner" "$FAKE_STATE/act.inner.int" "$FAKE_STATE/do
 FAKE_LOCK_SEEN=$HOME/.bana/act.lock FAKE_ACT_INT_SYSD=1 FAKE_ACT_SLEEP_SYSD=30 FAKE_ACT_OUT=$(cat "$sdfx/first.txt") \
   FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") sdci --bg "${own_group[@]}" bash "$bana" ci >"$T/out" 2>&1 &
 p=$!
-until_there "$FAKE_STATE/ctr/bana-systemd-wid/act.pid"
+until_there "$FAKE_STATE/act.inner"
 kill -INT -- "-$p"
 wait "$p" && st=0 || st=$?
 check "ci systemd: Ctrl-C reaches the container's act once" same "$(tr '\n' ' ' 2>/dev/null <"$FAKE_STATE/act.inner.int")" "int "
