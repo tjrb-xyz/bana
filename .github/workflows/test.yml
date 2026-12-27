@@ -39,9 +39,10 @@ jobs:
       - name: tests (macOS's /bin/bash 3.2 and awk)
         if: runner.os == 'macOS'
         run: BASH_UNDER_TEST=/bin/bash tests/run.sh
+      # HOME by name: Ubuntu 26.04's sudo (sudo-rs) ignores -E, and rustup finds its cargo there.
       - name: "tests (as root, so a Proxmox container's path too)"
         if: runner.os == 'Linux'
-        run: sudo -E env PATH="$PATH" tests/run.sh
+        run: sudo env PATH="$PATH" HOME="$HOME" tests/run.sh
       - name: the compiled installer (dash and bash; install.ps1 on pwsh)
         if: runner.os == 'Linux'
         run: SH=dash tests/install.sh && SH=bash tests/install.sh && SH=dash tests/install-real.sh && tests/install-ps1.sh
