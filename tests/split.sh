@@ -230,6 +230,16 @@ check "steps: only the step lines, by act's ids" same "$(sp split_runner_steps <
 check "steps, here (bana's machine): with their names" same "$(BANA_LOGS=here sp split_runner_steps <"$fx/act.jsonl" | sed -n 2p)" \
   "rust / cargo test: failed (12s)"
 check "steps, logs public: and the output" same "$(BANA_LOGS=public sp split_runner_steps <"$fx/act.jsonl" | grep -c PRIVATE)" 2
+# Lines of act's shape that act did not write (a systemd job's act runs beside the job's code):
+# a result not act's word, an id or time of another type, never text of theirs, never an error.
+sp split_runner_steps <"$fx/forged.jsonl" >"$T/out" 2>"$T/err" && st=0 || st=$?
+check "steps: forged lines give act's words and ids alone" same "$st|$(tr '\n' '|' <"$T/out")" \
+  "0|sd / step 0: ? (0s)|sd / step ?: ok (1s)|sd / step 1: ok (0s)|sd / Post step ?: failed (0s)|sd / ? step 2: skipped (0s)|?: ?|sd: cancelled|sd: ok|"
+check "steps: forged lines, nothing of theirs, not even in an error" same "$(cat "$T/out" "$T/err" | grep -c hunter2)" 0
+mkdir -p "$T/w/fs/out" && cp "$fx/forged.jsonl" "$T/w/fs/out/act.jsonl" && rm -f "$T/w/fs/sum"
+GITHUB_STEP_SUMMARY=$T/w/fs/sum sp split_runner_summary "$T/w/fs" >/dev/null 2>&1 || true
+check "steps: the summary of forged lines, by ids and words" same \
+  "$(grep -c 'hunter2\|API_KEY' "$T/w/fs/sum") $(grep -c '^| sd / ' "$T/w/fs/sum")" "0 4"
 
 # ---- split: jobs that need systemd, on the runner (lib/systemd.sh's part; stand-in docker and act) ----
 # tests/fixtures/systemd's workflow and act's recordings (tests/run.sh's systemd section): plan; sd
@@ -276,6 +286,15 @@ mutant "--pid=host" '{ sub(/run -d --rm --name/, "run -d --pid=host --rm --name"
 mutant "--network host" '{ sub(/run -d --rm --name/, "run -d --network host --rm --name"); print }' "--network host: more than"
 mutant "--device" '{ sub(/run -d --rm --name/, "run -d --device /dev/kvm --rm --name"); print }' "--device: more than"
 mutant "--mount" '{ sub(/run -d --rm --name/, "run -d --mount type=bind,src=/,dst=/h --rm --name"); print }' "--mount: more than"
+# Each other way to write a mount or the runner's network.
+mutant "a flag added to sd_run_flags" '{ print } /^ *sd_run_flags=/ { s = $0; sub(/sd_run_flags=.*/, "", s); print s "sd_run_flags+=(-v /:/host)" }' "sd_run_flags, other than bana's"
+mutant "-v unquoted" '{ sub(/-v "\$bin:\/bana\/bin\/act:ro"/, "-v /:/host -v \"$bin:/bana/bin/act:ro\""); print }' "a mount, not read-only: /:/host"
+mutant "-v glued, of the runner's /var/run, read-only" '{ sub(/-v "\$bin:\/bana\/bin\/act:ro"/, "-v\"/var/run:/r:ro\" -v \"$bin:/bana/bin/act:ro\""); print }' "a mount of a path bana does not name: /var/run:/r:ro"
+mutant "-v=" '{ sub(/-v "\$bin:\/bana\/bin\/act:ro"/, "-v=/:/h:ro -v \"$bin:/bana/bin/act:ro\""); print }' "a mount of a path bana does not name: /:/h:ro"
+mutant "-dv, short flags together" '{ sub(/run -d --rm --name/, "run -dv /:/h --rm --name"); print }' "a mount, not read-only: /:/h"
+mutant "--net host" '{ sub(/run -d --rm --name/, "run -d --net host --rm --name"); print }' "--net : more than"
+mutant "--network \"host\"" '{ sub(/run -d --rm --name/, "run -d --network \"host\" --rm --name"); print }' "--network \"host: more than"
+mutant "--network=container:" '{ sub(/run -d --rm --name/, "run -d --network=container:x --rm --name"); print }' "--network=container: more than"
 mutant "an unpinned systemd image" '{ sub(/^ *split_sysd_image=.*/, "          split_sysd_image='"'"'catthehacker/ubuntu:act-24.04'"'"'"); print }' "split_sysd_image=catthehacker/ubuntu:act-24.04: an image pinned by digest only"
 mutant "a systemd label that is more" '{ sub(/^ *split_sysd=.*/, "          split_sysd=( '"'"'wid-systemd'"'"' \"$(id)\" )"); print }' "split_sysd: labels alone"
 # The runner's build: sd, sd2 and gated each in a container of their own.

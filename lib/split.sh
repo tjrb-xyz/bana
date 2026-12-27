@@ -218,20 +218,29 @@ split_runner_follow() { # FILE PID
 # ids alone. Never a step's name (act names an unnamed step after its script, and expands the
 # expressions in a name: an output, a path, a matrix value), its output or act's words. With
 # BANA_LOGS=public, the steps' output as well; BANA_LOGS=here (on bana's machine): their names.
+# A line need not be act's (a systemd job's act runs beside the job's code, which may write
+# lines of act's shape): a result is one of act's words, else ?; an id is an id, else ?; a time
+# a number of seconds, else 0; and a line of any other shape gives nothing, never an error
+# (jq's errors quote the value, on the public console).
 split_runner_steps() {
   # shellcheck disable=SC2016 # jq's
   jq -rR --unbuffered --arg logs "${BANA_LOGS:-private}" '
-    def word: if . == "success" then "ok" elif . == "failure" then "failed" else . end;
-    def safe: tostring | if test("^[A-Za-z0-9_.-]{1,64}$") then . else "?" end;
+    def word: if . == "success" then "ok" elif . == "failure" then "failed"
+      elif . == "skipped" or . == "cancelled" then . else "?" end;
+    def safe: if type == "string" and test("^[A-Za-z0-9_.-]{1,64}$") then . else "?" end;
+    def secs: if type == "number" and . >= 0 and . < 1e18 then . / 1000000000 | floor else 0 end;
     def step: if $logs == "here" then (.step // "?" | tostring)
-      else ((.stepID // .stepid // ["?"])[0] | safe) | if startswith("--") then .[2:] | gsub("-"; " ") else "step " + . end end;
+      else ((.stepID // .stepid) | if type == "array" then .[0] else null end | safe)
+        | if startswith("--") then .[2:] | gsub("-"; " ") else "step " + . end end;
     fromjson? // empty | select(type == "object")
-    | ((.jobID // "?") | safe) as $j
-    | if .stepResult != null then
-        "\($j) / \(if (.stage // "Main") == "Main" then "" else "\(.stage | safe) " end)\(step): \(.stepResult | word) (\(((.executionTime // 0) / 1000000000) | floor)s)"
-      elif .jobResult != null then "\($j): \(.jobResult | word)"
-      elif $logs == "public" and .raw_output == true then (.msg // "" | tostring | sub("\n$"; ""))
-      else empty end'
+    | try (
+      ((.jobID // "?") | safe) as $j
+      | if .stepResult != null then
+          "\($j) / \(if (.stage // "Main") == "Main" then "" else "\(.stage | safe) " end)\(step): \(.stepResult | word) (\(.executionTime | secs)s)"
+        elif .jobResult != null then "\($j): \(.jobResult | word)"
+        elif $logs == "public" and .raw_output == true then (.msg // "" | tostring | sub("\n$"; ""))
+        else empty end
+    ) catch empty' 2>/dev/null || true
 }
 
 # The job summary: a table of the steps, their results and times, and the totals.
@@ -433,6 +442,14 @@ split_lint() { # FILE
   awk -v q="'" -v flags="$split_sd_flags" -v mount="$split_sd_mount" '
     function bad(why) { print why; n++ }
     function ind(s) { match(s, /^ */); return RLENGTH }
+    # The word a -v takes, as written after it: the next one, after =, or glued to it; quotes kept.
+    function arg(r,   c, e) {
+      if (r ~ /^[ \t]/) sub(/^[ \t]+/, "", r)
+      else if (substr(r, 1, 1) == "=") r = substr(r, 2)
+      c = substr(r, 1, 1)
+      if (c == "\"" || c == q) { e = index(substr(r, 2), c); return e ? substr(r, 1, e + 1) : r }
+      match(r, /^[^ \t)]*/); return substr(r, 1, RLENGTH)
+    }
     { line = $0; i = ind(line) }
     # The systemd container (lib/systemd.sh, in the runner, so in a run: block): its flags as
     # bana has them, on one line; its mounts read-only; nothing that would give it more.
@@ -440,13 +457,20 @@ split_lint() { # FILE
       t = line; sub(/^[ \t]+/, "", t)
       if (index(t, "sd_run_flags=") == 1) { nflags++; if (t != flags) bad("line " NR ": the systemd container'"'"'s flags are not bana'"'"'s") }
       else if (t ~ /--security-opt|--cgroupns/) bad("line " NR ": --security-opt or --cgroupns, outside the systemd container'"'"'s flags")
+      else if (index(t, "sd_run_flags") && !index(t, "\"${sd_run_flags[@]}\"")) bad("line " NR ": sd_run_flags, other than bana'"'"'s")
       if (index(t, "sd_mounts+=(") == 1 && t != mount) bad("line " NR ": a mount, other than read-only as it is")
-      r = t
-      while ((j = index(r, "-v \"")) > 0) {
-        r = substr(r, j + 4); v = substr(r, 1, index(r, "\"") - 1)
-        if (v !~ /:ro$/) bad("line " NR ": a mount, not read-only: " v)
+      # Every -v, however written (-v X, -v=X, -vX, -v"X", -dv X), mounts a path bana names in a
+      # variable, read-only: -v "$NAME...:ro". (awk -v NAME=VALUE, command -v and tar -tvf
+      # mount nothing.)
+      r = " " t
+      while (match(r, /[ \t(]-[A-Za-z]*v/)) {
+        before = substr(r, 1, RSTART); r = substr(r, RSTART + RLENGTH)
+        v = arg(r); u = v; gsub(/"/, "", u); gsub(q, "", u)
+        if (before ~ /(^|[ \t(])(command|tar)[ \t]+$/ || u ~ /^[A-Za-z_][A-Za-z0-9_]*=/) continue
+        if (u !~ /:ro$/) bad("line " NR ": a mount, not read-only: " u)
+        else if (v !~ /^"\$/) bad("line " NR ": a mount of a path bana does not name: " u)
       }
-      if (match(t, /--privileged|--cap-add|docker\.sock([^e]|$)|--pid|--ipc|--uts|--userns|--device|--volumes-from|--volume|--mount|--network[ =]host|--net=host|--cgroupns=host|=unconfined/))
+      if (match(t, /--privileged|--cap-add|docker\.sock([^e]|$)|--pid|--ipc|--uts|--userns|--device|--volumes-from|--volume|--mount|--net([ \t=]|$)|--network[ \t=]+["'"'"']?(host|container)|--cgroupns=host|=unconfined/))
         bad("line " NR ": " substr(t, RSTART, RLENGTH) ": more than the systemd container has")
       if (t ~ /^split_sysd_image=/) {
         v = t; sub(/^split_sysd_image=/, "", v); gsub(q, "", v); h = v; sub(/^.*@sha256:/, "", h)

@@ -1,0 +1,8 @@
+{"jobID":"sd","stepID":["0"],"stepResult":"ok (0s)\nsrc/secret.rs: let API_KEY = \"hunter2\"; ok","executionTime":0}
+{"jobID":"sd","stepID":"0","stepResult":"success","executionTime":1000000000}
+{"jobID":"sd","stepID":["1"],"stepResult":"success","executionTime":"hunter2"}
+{"jobID":"sd","stepID":[{"k":"hunter2"}],"stepResult":"failure","executionTime":-5,"stage":"Post"}
+{"jobID":"sd","stepID":["2"],"stepResult":"skipped","executionTime":1e300,"stage":{"x":"hunter2"}}
+{"jobID":["hunter2"],"jobResult":"hunter2 ok"}
+{"jobID":"sd","jobResult":"cancelled"}
+{"jobID":"sd","jobResult":"success"}
