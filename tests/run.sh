@@ -891,6 +891,13 @@ for c in '{"n":1.5}' '{"n":null}' '{"o":{"a":1}}' '{"l":[1]}' '{"s":"a\u003cb"}'
   M=$c sdx 'sd_pick "$(printf "sd\tci/sd-1\t%s\t1" "$M")" >/dev/null' && st=0 || st=$?
   check "sd_pick: cannot pick $c" same "$st" 1
 done
+# sd_alone: each entry's values let it through alone (act's --matrix lets through an entry that
+# lacks a key given), or the job runs whole.
+for c in $'n:1\nn:2|alone' $'n:1\tv:x\nn:1\tv:y|alone' $'os:a\tx:1\nos:b|alone' $'n:1\nm:0\tn:1|whole' \
+  $'m:0\tn:1\nn:1|whole' $'n:1\nn:1|whole' $'\n\n|whole'; do
+  M=${c%|*} sdx 'printf "%s" "$M" | sd_alone' && r=alone || r=whole
+  check "sd_alone: $(printf '%s' "${c%|*}" | tr '\n\t' '; '): $r" same "$r" "${c##*|}"
+done
 sdx 'sd_args=(x -e "$PWD/.github/bana.conf" --secret-file="$FAKE_STATE/act-linux" --var-file /dev/null --env-file rel --input-file "$FAKE_STATE/none"); sd_files' >"$T/out"
 check "sd_files: the files act reads, as they are here" same "$(tr '\n' ' ' <"$T/out")" "$PWD/.github/bana.conf $FAKE_STATE/act-linux "
 
@@ -950,6 +957,16 @@ FAKE_ACT_OUT_SYSD=$(printf '%s\n' '[ci/plan] ⭐ Run Main x' '[ci/sd2 ] ⭐ Run 
 check "sd_after (text): each entry's lines under its own name" same "$st $(grep -c '^\[ci/sd2-1\] ' "$T/out") $(grep -c '^\[ci/sd2-2\] ' "$T/out")" "0 5 5"
 check "sd_after (text): not the job's" lacks "$T/out" "[ci/sd2 ]"
 check "sd_after (text): each entry's end" same "$(grep -c '^\[ci/sd2-[12]\] 🏁  Job succeeded$' "$T/out")" 2
+# act's text names the entries of a matrix it skipped, without their values: sd2's two, recovered
+# so (the probe missed them), run whole, in one container.
+sd_world
+grep -v '"jobID":"sd2"' "$FAKE_STATE/fx/probe.jsonl" >"$FAKE_STATE/fx/p2" && mv "$FAKE_STATE/fx/p2" "$FAKE_STATE/fx/probe.jsonl"
+# shellcheck disable=SC2016 # act's backquotes
+{ cat "$sdfx/first.txt"; printf '%s\n' '[ci/sd2-1] 🚧  Skipping unsupported platform -- Try running with `-P wid-systemd=...`' \
+  '[ci/sd2-2] 🚧  Skipping unsupported platform -- Try running with `-P wid-systemd=...`'; } >"$T/sd-first"
+FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") sd_run text "$T/sd-first" && st=0 || st=$?
+check "sd_after (text): a matrix act skipped, its entries without values: whole, in one container" same \
+  "$st $(inner_jobs) $(grep -c -- '--matrix' "$FAKE_STATE/act.inner")" "0 sd gated sd2  0"
 # A matrix bana cannot pick apart (an object's value): its entries in one container, as act runs them.
 sd_world
 sed 's/"matrix":{"n":\([12]\)}/"matrix":{"n":{"v":\1}}/' "$FAKE_STATE/fx/probe.jsonl" >"$FAKE_STATE/fx/p2" && mv "$FAKE_STATE/fx/p2" "$FAKE_STATE/fx/probe.jsonl"

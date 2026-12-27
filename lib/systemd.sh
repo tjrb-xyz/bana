@@ -374,13 +374,18 @@ sd_runs_on() { # ID
 
 # ID in systemd containers: each of its entries (the probe's) in one of its own, one after the
 # other, act's --matrix picking it by its values (sd_pick); all of them in one when bana cannot
-# pick them apart (a value that is not a plain string, a whole number or a boolean). Its status:
+# pick each alone (a value that is not a plain string, a whole number or a boolean; no values, as
+# act's text names an entry it skipped; two entries no key tells apart: sd_alone). Its status:
 # the first failure's.
 sd_one() { # MODE ID
-  local mode=$1 id=$2 st=0 rc e es=()
+  local mode=$1 id=$2 st=0 rc e p picks='' es=()
   while IFS= read -r e; do es+=("$e"); done < <(awk -F'\t' -v id="$id" '$1 == id' "$sd_probe_file")
   if ((${#es[@]} > 1)); then
-    for e in "${es[@]}"; do sd_pick "$e" >/dev/null || { es=(); break; }; done
+    for e in "${es[@]}"; do
+      p=$(sd_pick "$e") || { es=(); break; }
+      picks="$picks$(printf '%s' "$p" | tr '\n' '\t')"$'\n'
+    done
+    ((${#es[@]} == 0)) || printf '%s' "$picks" | sd_alone || es=()
   else
     es=()
   fi
@@ -395,6 +400,19 @@ sd_one() { # MODE ID
     ((st)) || st=$rc
   done
   return "$st"
+}
+# Whether each of the picks (a line each, K:V<TAB>K:V...) lets through its own entry alone: act's
+# --matrix lets an entry through when it has each value given for the keys it has, so any two must
+# differ in a key both have.
+sd_alone() {
+  awk -F'\t' '{ for (i = 1; i <= NF; i++) { c = index($i, ":"); k = substr($i, 1, c - 1); v[NR, k] = substr($i, c + 1); ks[NR] = ks[NR] "\n" k } }
+    END {
+      for (a = 1; a <= NR; a++) for (b = a + 1; b <= NR; b++) {
+        d = 0; n = split(substr(ks[a], 2), kk, "\n")
+        for (j = 1; j <= n; j++) if (((b, kk[j]) in v) && v[b, kk[j]] != v[a, kk[j]]) { d = 1; break }
+        if (!d) exit 1
+      }
+    }'
 }
 # act's --matrix values for ENTRY (a line of the probe's), K:V a line each, from its matrix as
 # act wrote it (act matches each as fmt's %v writes the value); fails for a value it cannot.
