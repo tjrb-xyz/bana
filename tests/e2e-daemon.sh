@@ -30,7 +30,9 @@
 # a matrix that uploads an archive per CPU: the green build keeps them as its files with the
 # project's installer, which installs demo under a scratch home, as bana install does. Then
 # a release: the pushed tag v0.1.0 builds at the tag tier, bana asks, the notes are saved,
-# and Publish runs gh release create --verify-tag (the stand-in's release store).
+# and Publish runs gh release create --verify-tag (the stand-in's release store). And one
+# with no tag yet: bana release v0.2.0 makes its package from the newest green build, and
+# Publish makes and pushes the tag.
 #
 # Then a second project, added while the daemon runs: one build at a time on the machine
 # (its push waits "after wid #N"), its push hook, bana pause (Run now still builds, the push
@@ -933,12 +935,41 @@ check "release: Publish, with that rev" same "$code" 202
 published() { [[ $(rel 'j["state"]') == published ]]; }
 until_ok 120 "v0.1.0 published" published
 check "release: published, with its URL" same "$(rel 'j["url"]')" "https://github.com/acme/wid/releases/tag/v0.1.0"
-check "release: gh release create --verify-tag, from dist" has "$FAKE_LOG" "gh release create v0.1.0 -R acme/wid --verify-tag --title wid v0.1.0 --notes-file $d/releases/v0.1.0.notes.md --latest "
-check "release: its files are SHA256SUMS's, and SHA256SUMS" same "$(tr '\n' ' ' <"$FAKE_RELEASE_STORE/v0.1.0/assets")" \
-  "$(awk '{ print $2 }' "$dist/SHA256SUMS" | tr '\n' ' ')SHA256SUMS "
+check "release: gh release create --verify-tag" has "$FAKE_LOG" "gh release create v0.1.0 -R acme/wid --verify-tag --title wid v0.1.0 --notes-file $d/releases/v0.1.0.notes.md --latest "
+pack=$d/builds/$id/package/v0.1.0
+check "release: its package: the build's files, the installer, README, CHANGELOG, SHA256SUMS" same "$(names "$pack")" \
+  "CHANGELOG.md README.md SHA256SUMS demo-$pos-arm64.tar.gz demo-$pos-x64.tar.gz install.sh "
+check "release: SHA256SUMS holds for them" bash -c "cd '$pack' && sha256sum -c --quiet SHA256SUMS"
+check "release: the package is what GitHub got" same "$(LC_ALL=C sort "$FAKE_RELEASE_STORE/v0.1.0/assets" | tr '\n' ' ')" "$(names "$pack")"
+check "release: CHANGELOG.md has its notes" same "$(sed -n 's/ - 20..-..-..$//; /./p' "$pack/CHANGELOG.md" | tr '\n' '|')" \
+  "# Changelog|## v0.1.0|The first wid.|"
 check "release: its notes, then Tested and Install" same "$(grep -E '^## |^The first' "$FAKE_RELEASE_STORE/v0.1.0/notes" | tr '\n' '|')" \
   "The first wid.|## Tested|## Install|"
 check "release: the ask is over" same "$(api /local | jq_ 'j["release"]')" ""
+# With no tag: from the newest green build, in the terminal, then Publish on the page.
+out=$(cd "$w" && bash "$bana" release v0.2.0 --no-open 2>&1) && code=0 || code=$?
+[[ $code == 0 ]] || echo "$out" >&2
+rel() { api /releases/v0.2.0 | jq_ "$1"; }
+pack=$(rel 'j["dir"]')
+[[ $(rel 'j["package"]') == True ]] || echo "$out" >&2
+check "bana release: a package of the newest green build" same "$code|$(names "$pack")" \
+  "0|CHANGELOG.md README.md SHA256SUMS demo-$pos-arm64.tar.gz demo-$pos-x64.tar.gz install.sh "
+check "bana release: says where it is, and its page" same \
+  "$(grep -cxF -e "$pack:" -e "  README.md" -e "Read it, then publish it:" <<<"$out")" 3
+check "bana release: its installer is the version's" has "$pack/install.sh" "TAG='v0.2.0'"
+check "bana release: CHANGELOG.md: this version, then the one before" same \
+  "$(grep -E '^## |^The first' "$pack/CHANGELOG.md" | sed 's/ - 20..-..-..$//' | tr '\n' '|')" "## v0.2.0|## v0.1.0|The first wid.|"
+check "bana release: no tag yet" same "$(git ls-remote --tags "$T/origin.git" v0.2.0)" ""
+api /releases/v0.2.0/publish -o /dev/null -X POST -H 'content-type: application/json' -d "{\"rev\":$(rel 'j["notes"]["rev"]')}"
+until_ok 120 "v0.2.0 published" published
+check "bana release: Publish makes the tag, annotated, at the commit built" same \
+  "$(git -C "$T/origin.git" cat-file -t v0.2.0) $(git -C "$T/origin.git" rev-parse 'v0.2.0^{commit}')" "tag $(rel 'j["sha"]')"
+check "bana release: then the GitHub release, from the package" same \
+  "$(LC_ALL=C sort "$FAKE_RELEASE_STORE/v0.2.0/assets" | tr '\n' ' ')" "$(names "$pack")"
+(cd "$w" && bash "$bana" daemon poke >/dev/null)
+sleep 3
+check "bana release: the tag it made builds nothing" same \
+  "$(api /builds | jq_ '[b["id"] for b in j["builds"] if "v0.2.0" in (b.get("ref") or "")]')" "[]"
 clean release
 
 # ---- 9. a second project, added while the daemon runs ----------------------------------------

@@ -147,6 +147,11 @@ default branch (no `--verify-tag`), and GitHub's automatic *Source code* archive
 or changelog links. The release's page says the notes and files become public. Release files are built by the
 release tier (on the public repository inside the sealed bundle, or here), and uploaded from your machine.
 
+The package's `README.md` and `CHANGELOG.md` go there too, so the project's own stay out: the README is a short
+one about the files, unless `release.readme` names one written for the public, and the changelog has the public
+releases' notes. For a release made from a build (`bana release`), Publish makes the tag in the private
+repository, at the commit built, before gh makes the public one's.
+
 Before Publish uploads anything to the public repository, it reads every file for the private repository's
 name (in ASCII and UTF-16LE), `/home/runner/work/` and the build's checkout paths. A file is read by what its
 bytes say it is, not its name: gzip, bzip2, xz and zstd streams through their tools; tar and zip (jar, whl,

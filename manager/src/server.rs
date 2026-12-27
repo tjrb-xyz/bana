@@ -667,8 +667,10 @@ fn local_routes(d: Daemon) -> Router {
         .route("/queue", post(queue_build))
         .route("/queue/clear", post(clear_queue))
         .route("/pending", get(pending).post(queue_pending))
-        .route("/releases", get(releases))
+        .route("/releases", get(releases).post(make_release))
+        .route("/next-version", get(next_version))
         .route("/releases/{tag}", get(release_state))
+        .route("/releases/{tag}/files/{name}", get(package_file))
         .route("/releases/{tag}/notes", put(release_notes))
         .route("/releases/{tag}/publish", post(publish_release))
         .route("/releases/{tag}/dismiss", post(dismiss_release))
@@ -678,6 +680,31 @@ fn local_routes(d: Daemon) -> Router {
 /// The releases, the newest first.
 async fn releases(State(d): D) -> Json<Value> {
     Json(json!({ "releases": d.releases() }))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MakeRelease {
+    tag: String,
+    /// None: the newest that passed.
+    build: Option<u64>,
+}
+
+/// A release from a build that passed: bana asks about it. It publishes
+/// nothing, and makes no tag.
+async fn make_release(State(d): D, Json(b): Json<MakeRelease>) -> Response {
+    match d.make_release(&b.tag, b.build).await {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => release_error(e),
+    }
+}
+
+/// {tag}: the version to offer for the next release.
+async fn next_version(State(d): D) -> Response {
+    match d.next_version().await {
+        Ok(tag) => Json(json!({ "tag": tag })).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
 }
 
 fn no_release(tag: &str) -> Response {
@@ -861,6 +888,19 @@ async fn build_file(State(d): D, Path((id, name)): Path<(u64, String)>) -> Respo
             format!("build {id} has no file {name}"),
         );
     };
+    file(name, path).await
+}
+
+/// One of a release's package's files, by a name its record lists.
+async fn package_file(State(d): D, Path((tag, name)): Path<(String, String)>) -> Response {
+    match d.package_file(&tag, &name) {
+        Some(path) => file(name, path).await,
+        None => err(StatusCode::NOT_FOUND, format!("{tag} has no file {name}")),
+    }
+}
+
+/// A file, as a download.
+async fn file(name: String, path: std::path::PathBuf) -> Response {
     match tokio::task::spawn_blocking(move || std::fs::read(path)).await {
         Ok(Ok(bytes)) => (
             [
@@ -1341,6 +1381,12 @@ mod tests {
         ] {
             assert!(!script.contains(bare), "{bare}");
         }
+        // A local named at hides the function that writes those links, and the card fails.
+        assert_eq!(
+            script.matches(" at = ").count(),
+            1,
+            "at() alone has that name"
+        );
         assert!(page.contains("Pause automatic builds") && !page.contains("Pause new builds"));
         assert!(page.contains("No projects yet: run bana add in a project's checkout."));
         assert!(page.contains("Run bana add in its checkout, or bana remove"));
@@ -1977,7 +2023,10 @@ esac"#,
             ("GET", "/ci/v1/p/p/pending"),
             ("POST", "/ci/v1/p/p/pending"),
             ("GET", "/ci/v1/p/p/releases"),
+            ("POST", "/ci/v1/p/p/releases"),
+            ("GET", "/ci/v1/p/p/next-version"),
             ("GET", "/ci/v1/p/p/releases/v0.1.0"),
+            ("GET", "/ci/v1/p/p/releases/v0.1.0/files/README.md"),
             ("PUT", "/ci/v1/p/p/releases/v0.1.0/notes"),
             ("POST", "/ci/v1/p/p/releases/v0.1.0/publish"),
             ("POST", "/ci/v1/p/p/releases/v0.1.0/dismiss"),

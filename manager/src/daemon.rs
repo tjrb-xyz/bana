@@ -18,10 +18,11 @@
 //! the job containers too. A build the daemon left running (a stop, a crash) is
 //! ended at the next start, and run again once if nothing moved on.
 //!
-//! A build of a tag at `daemon.tag_tier` makes the tag's release: bana finds
-//! the previous release and the changes since ([`crate::notes`]), asks when
-//! the build passed with files, and publishes on the owner's yes, never
-//! before ([`crate::release`]).
+//! The owner makes a release from a build that passed
+//! ([`Daemon::make_release`]), or pushes a tag, whose build at
+//! `daemon.tag_tier` makes it. bana finds the previous release and the changes
+//! since ([`crate::notes`]), makes its package ([`crate::package`]), asks, and
+//! publishes on the owner's yes, never before ([`crate::release`]).
 //!
 //! A fix's rounds ([`crate::rounds`]) are builds too: one per failed job
 //! (`bana ci <tier> -j <job>`), with the fix's ref and before, at the failing
@@ -54,14 +55,15 @@
 //! - `builds/<id>/`: `build.json` ([`Record`]), `jobs.txt` (`act -l`),
 //!   `event.json`, `act.jsonl` (act's lines, and bana's), `artifacts/`, and
 //!   `secrets` (0600) while act runs; after a green build, `dist/`: what its
-//!   jobs uploaded ([`crate::artifacts`]) with the project's installer;
+//!   jobs uploaded ([`crate::artifacts`]) with the project's installer, and
+//!   `package/<tag>/`: a release's package;
 //! - `act-cache/`: act's action cache;
 //! - `daemon.lock`: locked (flock) while a daemon runs here;
 //! - `vars`: optional, the owner's `KEY=value` lines for `vars.*`;
 //! - `fix/`: the fixes Fix with Claude made in the owner's checkout
 //!   ([`crate::fix`]): `<sha7>/`, the worktree, and `<sha7>.d/`, where the
 //!   daemon keeps `rounds.json`.
-//! - `releases/`: `<tag>.json`, a release a tag's build at the tag tier made
+//! - `releases/`: `<tag>.json`, a release made from a build
 //!   ([`crate::release`]); `<tag>.log`, what gh said when it was published,
 //!   and `<tag>.notes.md`, what went on GitHub.
 //!
@@ -131,6 +133,7 @@ use crate::actlog::{
 };
 use crate::fix;
 use crate::notes;
+use crate::package::{self, Package};
 use crate::release::{self, Release};
 use crate::rounds::{self, Ask, Round, RoundBuild, Rounds};
 use crate::sweep;
@@ -954,6 +957,17 @@ impl Dist {
             &self.files
         }
     }
+
+    /// The files of a release: those SHA256SUMS lists, and itself.
+    pub fn release_files(&self) -> impl Iterator<Item = &DistEntry> {
+        self.available().iter().filter(|f| f.release)
+    }
+
+    /// It has files for a release: SHA256SUMS lists some.
+    fn has_release(&self) -> bool {
+        self.release_files().any(|f| f.name == "SHA256SUMS")
+            && self.release_files().any(|f| f.name != "SHA256SUMS")
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -966,6 +980,16 @@ pub struct DistEntry {
     pub platform: Option<String>,
     /// In SHA256SUMS: a release's file (release.files, and the installer).
     pub release: bool,
+}
+
+impl From<&DistEntry> for package::File {
+    fn from(f: &DistEntry) -> Self {
+        Self {
+            name: f.name.clone(),
+            bytes: f.bytes,
+            platform: f.platform.clone(),
+        }
+    }
 }
 
 /// Lines of one build's log, from a byte offset in act.jsonl.
@@ -1030,6 +1054,8 @@ struct Shared {
     rounds: tokio::sync::watch::Sender<u64>,
     /// A release's previous release and changes are to be found.
     seed: Notify,
+    /// One package is made at a time ([`Shared::make_package`]).
+    packaging: tokio::sync::Mutex<()>,
     stop: tokio::sync::watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// daemon.lock, locked while this daemon runs ([`claim`]).
@@ -1179,6 +1205,7 @@ impl Daemon {
             post_now: Notify::new(),
             rounds: tokio::sync::watch::Sender::new(0),
             seed: Notify::new(),
+            packaging: tokio::sync::Mutex::new(()),
             stop,
             tasks: Mutex::new(Vec::new()),
             claimed: Mutex::new(Some(claimed)),
@@ -1733,10 +1760,12 @@ impl Daemon {
     /// All bana knows of release `tag`, without asking GitHub: the page's
     /// card, and Claude's release_context. `previous` is null until found,
     /// and its `tag` null for a first release; `files` are those a release
-    /// uploads (SHA256SUMS lists them); `tested` is the build's CI report
+    /// uploads: the package's, in `dir`, or the build's own until it is made
+    /// (`package`: whether it is, and why not); `tested` is the build's CI report
     /// table, as `## Tested` will have it; `title` is the one Publish gives.
-    /// When git could not read the changes, or local tags stood in for gh,
-    /// a read asks for them again (at most once a minute).
+    /// When git could not read the changes, local tags stood in for gh, or
+    /// the package could not be made, a read asks again (at most once a
+    /// minute).
     pub fn release(&self, tag: &str) -> Option<Value> {
         let s = &self.0.settings;
         let (mut v, build) = {
@@ -1750,17 +1779,27 @@ impl Daemon {
                 r.state,
                 release::State::Publishing | release::State::Published
             );
-            if open && !r.seed && (r.seed_error.is_some() || guessed) && now() - r.retried_at >= 60
-            {
-                (r.seed, r.retried_at) = (true, now());
+            let failed = r.package.as_ref().is_some_and(|p| p.error.is_some());
+            let again = r.seed_error.is_some() || guessed;
+            if open && !r.seed && (again || failed) && now() - r.retried_at >= 60 {
+                (r.seed, r.retried_at) = (again, now());
+                if failed {
+                    r.package = None;
+                }
                 self.0.seed.notify_one();
             }
             let r = inner.releases.get(tag)?;
             let rec = inner.records.get(&r.build);
-            let files: Vec<&DistEntry> = rec
-                .and_then(|b| b.dist.as_ref())
-                .map(|d| d.available().iter().filter(|f| f.release).collect())
-                .unwrap_or_default();
+            let package = r.package.as_ref().filter(|p| p.error.is_none());
+            let dir = self.0.package_dir(r.build, tag);
+            let made = package.is_some() && dir.is_dir();
+            let files: Vec<package::File> = match package.filter(|_| made) {
+                Some(p) => p.files.clone(),
+                None => rec
+                    .and_then(|b| b.dist.as_ref())
+                    .map(|d| d.release_files().map(package::File::from).collect())
+                    .unwrap_or_default(),
+            };
             let mut platforms: Vec<String> =
                 files.iter().filter_map(|f| f.platform.clone()).collect();
             platforms.sort();
@@ -1788,7 +1827,9 @@ impl Daemon {
                     "duplicated": check.duplicated},
                 "install": files.iter().any(|f| f.name == "install.sh")
                     .then(|| format!("bana install {}", r.build)),
-                "dir": self.0.build_dir(r.build).join("dist"),
+                "makes_tag": r.makes_tag, "package": made,
+                "package_error": r.package.as_ref().and_then(|p| p.error.clone()),
+                "dir": if made { dir } else { self.0.build_dir(r.build).join("dist") },
                 "page_url": format!("http://127.0.0.1:{}/#p={}&release={}", s.port, s.prefix, r.tag),
             });
             (v, r.build)
@@ -1821,12 +1862,96 @@ impl Daemon {
             .ok_or_else(|| release::Error::Missing(format!("no release {tag}")))?;
         let rev = release::save_notes(r, text, title, rev, source, now())?;
         self.0.save_release(r);
+        self.0.seed.notify_one();
         let check = r.check();
         self.0.publish(inner);
         Ok(json!({"tag": tag, "rev": rev, "missing_prs": check.missing,
             "outside_range": check.outside_range, "duplicated": check.duplicated,
             "page_url": format!("http://127.0.0.1:{}/#p={}&release={tag}",
                 self.0.settings.port, self.0.settings.prefix)}))
+    }
+
+    /// The version `bana release` and the page offer: the one after the
+    /// highest tag, or release made here.
+    pub async fn next_version(&self) -> Result<String, String> {
+        let tags = self.0.git(&["tag", "-l"], 30).await?;
+        let inner = self.0.lock();
+        let published = inner.releases.values();
+        let published = published.filter(|r| r.state == release::State::Published);
+        Ok(notes::next_version(
+            tags.lines().chain(published.map(|r| r.tag.as_str())),
+        ))
+    }
+
+    /// The owner makes release `tag` from a build that passed (`build`, else
+    /// the newest with files, else the newest): bana asks about it, and
+    /// finds its changes and makes its package ([`Shared::seeder`]). A build
+    /// that uploaded nothing makes one of README.md and CHANGELOG.md. The
+    /// tag itself is Publish's.
+    pub async fn make_release(
+        &self,
+        tag: &str,
+        build: Option<u64>,
+    ) -> Result<Value, release::Error> {
+        let there = format!("refs/tags/{tag}^{{commit}}");
+        let there = if release::valid_tag(tag) {
+            let args = ["rev-parse", "--quiet", "--verify", &there];
+            self.0.git(&args, 30).await.ok()
+        } else {
+            None
+        };
+        let mut inner = self.0.lock();
+        let inner = &mut *inner;
+        let id = match build {
+            Some(id) => id,
+            None => {
+                let ready: Vec<&Record> = inner
+                    .records
+                    .values()
+                    .rev()
+                    .filter(|r| releasable(r).is_ok())
+                    .collect();
+                let files = ready.iter().find(|r| r.dist.is_some());
+                files
+                    .or(ready.first())
+                    .map(|r| r.request.id)
+                    .ok_or_else(|| release::Error::Refused("no build here has passed yet".into()))?
+            }
+        };
+        let rec = inner
+            .records
+            .get(&id)
+            .ok_or_else(|| release::Error::Missing(format!("no build {id}")))?;
+        releasable(rec).map_err(release::Error::Refused)?;
+        let q = rec.request.clone();
+        let mut r = release::from_build(inner.releases.get(tag), tag, &q.sha, id, now())?;
+        if let Some(at) = there.filter(|at| at.trim() != q.sha) {
+            return Err(release::Error::Refused(format!(
+                "{tag} is a tag already, of commit {}, and build #{id} is of {}: pick the next version",
+                at.trim().get(..7).unwrap_or(""),
+                q.sha.get(..7).unwrap_or(&q.sha)
+            )));
+        }
+        r.public_repo = self.0.settings.public_release().map(String::from);
+        eprintln!("bana daemon: {tag} made from build {id}: asking to publish it");
+        self.0.save_release(&r);
+        inner.releases.insert(tag.to_string(), r);
+        self.0.publish(inner);
+        self.0.seed.notify_one();
+        let s = &self.0.settings;
+        Ok(
+            json!({"tag": tag, "state": "asking", "build": id, "sha": q.sha, "tier": q.tier,
+            "ref": watch::short_ref(&q.git_ref),
+            "page_url": format!("http://127.0.0.1:{}/#p={}&release={tag}", s.port, s.prefix)}),
+        )
+    }
+
+    /// A file of release `tag`'s package, to download: only a name it lists.
+    pub fn package_file(&self, tag: &str, name: &str) -> Option<PathBuf> {
+        let inner = self.0.lock();
+        let r = inner.releases.get(tag)?;
+        let listed = r.package.as_ref()?.files.iter().any(|f| f.name == name);
+        listed.then(|| self.0.package_dir(r.build, tag).join(name))
     }
 
     /// Not now: bana stops asking about release `tag`.
@@ -1863,11 +1988,11 @@ impl Daemon {
             .get_mut(tag)
             .ok_or_else(|| release::Error::Missing(format!("no release {tag}")))?;
         release::can_publish(r, rev)?;
-        let files = inner
-            .records
-            .get(&r.build)
-            .and_then(|b| b.dist.as_ref())
-            .is_some_and(|d| d.available().iter().any(|f| f.name == "SHA256SUMS"));
+        let files = match inner.records.get(&r.build) {
+            Some(b) if r.makes_tag && b.dist.is_none() => true,
+            Some(b) => b.dist.as_ref().is_some_and(Dist::has_release),
+            None => false,
+        };
         if !files {
             return Err(release::Error::Refused(format!(
                 "build #{}'s files are gone: re-run it",
@@ -2774,13 +2899,14 @@ impl Shared {
                     Some(why) => eprintln!("bana daemon: {tag} cannot be published: {why}"),
                 }
                 self.save_release(r);
+                self.seed.notify_one();
             }
         }
         self.publish(inner);
     }
 
     /// Finds each queued release's previous release and the changes since
-    /// it, one at a time.
+    /// it, then makes the packages that are due, one at a time.
     async fn seeder(self: Arc<Self>) {
         let mut stop = self.stop.subscribe();
         loop {
@@ -2816,6 +2942,14 @@ impl Shared {
                     }
                 }
                 self.publish(inner);
+            }
+            let due: Vec<String> = {
+                let inner = self.lock();
+                let due = inner.releases.values().filter(|r| r.wants_package());
+                due.map(|r| r.tag.clone()).collect()
+            };
+            for tag in due {
+                self.package(&tag).await;
             }
             tokio::select! {
                 _ = self.seed.notified() => {}
@@ -2908,6 +3042,208 @@ impl Shared {
         Ok((previous, changes))
     }
 
+    /// `builds/<id>/package/<tag>/`: what release `tag` publishes.
+    fn package_dir(&self, build: u64, tag: &str) -> PathBuf {
+        self.build_dir(build).join("package").join(tag)
+    }
+
+    /// Makes release `tag`'s package before anyone publishes it, so it can be
+    /// looked at, or taken elsewhere; the record says what is in it, or why
+    /// it could not be made.
+    async fn package(&self, tag: &str) {
+        let Some((build, rev)) = self.lock().releases.get(tag).map(|r| (r.build, r.rev())) else {
+            return;
+        };
+        let made = self.make_package(tag).await;
+        let mut inner = self.lock();
+        let inner = &mut *inner;
+        // Another build or newer notes since: the next round makes theirs.
+        if let Some(r) = inner
+            .releases
+            .get_mut(tag)
+            .filter(|r| (r.build, r.rev()) == (build, rev))
+        {
+            r.package = Some(match made {
+                Ok(m) => self.packaged(build, rev, tag, &m),
+                Err(e) => {
+                    eprintln!("bana daemon: {tag}: the package: {e}");
+                    r.retried_at = now();
+                    Package {
+                        build,
+                        rev,
+                        error: Some(e),
+                        ..Package::default()
+                    }
+                }
+            });
+            self.save_release(r);
+        }
+        self.publish(inner);
+    }
+
+    fn packaged(&self, build: u64, rev: u64, tag: &str, manifest: &[(String, String)]) -> Package {
+        let dir = self.package_dir(build, tag);
+        let file = |(_, name): &(String, String)| package::File {
+            bytes: std::fs::metadata(dir.join(name)).map_or(0, |m| m.len()),
+            platform: crate::artifacts::platform(name),
+            name: name.clone(),
+        };
+        Package {
+            build,
+            rev,
+            files: manifest.iter().map(file).collect(),
+            error: None,
+        }
+    }
+
+    /// Release `tag`'s package ([`crate::package`]), made afresh: the build's
+    /// release files, each still as SHA256SUMS says; the installers for `tag`
+    /// from the built commit's bana.conf; README.md and CHANGELOG.md with the
+    /// notes; SHA256SUMS. Each file's sha256 and name, SHA256SUMS last.
+    async fn make_package(&self, tag: &str) -> Result<Vec<(String, String)>, String> {
+        let _one = self.packaging.lock().await;
+        let s = &self.settings;
+        let (sha, build, first, text, title, day) = {
+            let inner = self.lock();
+            let r = inner.releases.get(tag).ok_or("the release is gone")?;
+            let n = r.notes.clone().unwrap_or_default();
+            let first = r.previous.as_ref().is_some_and(|p| p.tag.is_none());
+            let day = r.day.clone().unwrap_or_else(today);
+            (r.sha.clone(), r.build, first, n.text, n.title, day)
+        };
+        let dir = self.build_dir(build);
+        let conf = self.conf_at(&sha).await;
+        let part = dir.join("package").join(format!("{tag}.part"));
+        let (dist, to) = (dir.join("dist"), part.clone());
+        let names = tokio::task::spawn_blocking(move || copy_release(&dist, &to, build))
+            .await
+            .map_err(|e| e.to_string())??;
+        if names
+            .iter()
+            .any(|n| crate::artifacts::platform(n).is_some())
+        {
+            let at = dir.join("package/bana.conf");
+            std::fs::write(&at, &conf).map_err(|e| format!("{}: {e}", at.display()))?;
+            let env = [
+                ("BANA_CONFIG", at.to_string_lossy().into_owned()),
+                ("BANA_REPO", s.repo.clone()),
+                ("BANA_PREFIX", s.prefix.clone()),
+            ];
+            let into = format!("package/{tag}.part");
+            let how = ["--tag".to_string(), tag.to_string()];
+            self.installer(build, &into, &how, &env).await?;
+        }
+
+        // The texts, but for those the build itself uploaded.
+        let mut files: Vec<package::File> = dist_entries(&part)
+            .iter()
+            .filter(|f| f.name != "SHA256SUMS")
+            .map(package::File::from)
+            .collect();
+        let has = |name: &str| files.iter().any(|f| f.name == name);
+        let public = s.public_release().is_some();
+        let changelog = if has("CHANGELOG.md") {
+            None
+        } else {
+            let own = match public {
+                false => self.first_at(&sha, &package::CHANGELOGS).await,
+                true => None,
+            };
+            let past = if own.is_some() || first {
+                vec![]
+            } else {
+                let json = self
+                    .output(
+                        &s.gh,
+                        &["api", &package::past_path(&s.release_repo)],
+                        &dir,
+                        60,
+                    )
+                    .await?;
+                if !json.status.success() {
+                    return Err(format!("the earlier releases: {}", failure(&json)));
+                }
+                package::past(&String::from_utf8_lossy(&json.stdout), tag)?
+            };
+            let own = own.as_ref().map(|(_, text)| text.as_str());
+            Some(package::changelog(own, &past, tag, &day, &text))
+        };
+        let readme = if files.iter().any(|f| f.name.starts_with("README")) {
+            None
+        } else {
+            let own = match package::readme_path(&conf) {
+                Some(path) => Some(self.first_at(&sha, &[&path]).await.ok_or_else(|| {
+                    format!(
+                        "release.readme: no {path} at {}",
+                        sha.get(..7).unwrap_or("")
+                    )
+                })?),
+                None if public => None,
+                None => self.first_at(&sha, &package::READMES).await,
+            };
+            Some(match own {
+                Some((path, text)) => (package::readme_name(&path), text),
+                None => {
+                    let title = title.unwrap_or_else(|| release::title(&conf, &s.prefix, tag));
+                    let names: Vec<String> = files.iter().map(|f| f.name.clone()).collect();
+                    let install = release::install(&s.release_repo, tag, &names, &[]);
+                    (
+                        "README.md".into(),
+                        package::readme(&title, &files, install.as_deref()),
+                    )
+                }
+            })
+        };
+        let texts = changelog.map(|t| ("CHANGELOG.md".to_string(), t));
+        for (name, text) in texts.into_iter().chain(readme) {
+            std::fs::write(part.join(&name), text).map_err(|e| format!("{name}: {e}"))?;
+            files.push(package::File {
+                name,
+                ..package::File::default()
+            });
+        }
+        let to = self.package_dir(build, tag);
+        let names: Vec<String> = files.into_iter().map(|f| f.name).collect();
+        tokio::task::spawn_blocking(move || {
+            let mut manifest = write_sums(&part, names)?;
+            let own = crate::artifacts::sha256(&part.join("SHA256SUMS"))?;
+            manifest.push((own, "SHA256SUMS".into()));
+            let _ = std::fs::remove_dir_all(&to);
+            std::fs::rename(&part, &to).map_err(|e| format!("{}: {e}", to.display()))?;
+            Ok(manifest)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
+    /// The first of `paths` that commit `sha` has: its path and text.
+    async fn first_at(&self, sha: &str, paths: &[&str]) -> Option<(String, String)> {
+        for path in paths {
+            if let Ok(text) = self.git(&["show", &format!("{sha}:{path}")], 30).await {
+                return Some((path.to_string(), text));
+            }
+        }
+        None
+    }
+
+    /// Makes `tag`, annotated, at `sha`, and pushes it to origin: the clone's
+    /// own tag of that name, if any, never reached GitHub.
+    async fn make_tag(&self, tag: &str, sha: &str, title: &str) -> Result<(), String> {
+        // Not signed: a passphrase prompt would have no terminal here.
+        let args = ["tag", "--annotate", "--force", "--no-sign", "-m", title];
+        self.git(&[&args[..], &[tag, sha]].concat(), 30)
+            .await
+            .map_err(|e| format!("git tag {tag}: {e}"))?;
+        let cred = self.credentials();
+        let mut args: Vec<&str> = cred.iter().map(String::as_str).collect();
+        let name = format!("refs/tags/{tag}");
+        args.extend(["push", "--quiet", "origin", &name]);
+        self.git(&args, 120)
+            .await
+            .map(|_| ())
+            .map_err(|e| format!("git push of {tag}: {e}; nothing was published"))
+    }
+
     /// What the publish of `tag` does now, on its record and the page.
     fn progress(&self, tag: &str, what: &str) {
         let mut inner = self.lock();
@@ -2938,21 +3274,27 @@ impl Shared {
             }
             (r.progress, r.updated_at) = (None, now());
             self.save_release(r);
+            self.seed.notify_one();
         }
         self.publish(inner);
     }
 
-    /// The publish: every file still as SHA256SUMS says; the tag on origin
-    /// still at the built commit; the previous release still the notes' one
+    /// The publish: the package made afresh, every file still as the build
+    /// left it ([`Self::make_package`]); the tag on origin still at the built
+    /// commit, or not there yet for a release made from a build, whose tag is
+    /// made last of all; the previous release still the notes' one
     /// ([`release::rebased`]); on GitHub, a release already published with
     /// these files (by their digests) is taken as this one, and a draft a
     /// killed gh left is deleted (never with --cleanup-tag), but no other
-    /// draft; then `gh release create --verify-tag` from dist/ with the
+    /// draft; then `gh release create --verify-tag` from the package with the
     /// notes, `## Tested` and `## Install`, the files and SHA256SUMS. The
     /// release's URL, or why not.
     async fn publish_steps(&self, tag: &str) -> Result<String, String> {
         let s = &self.settings;
-        let (sha, build, text, title) = {
+        let notes_file = s.dir.join("releases").join(format!("{tag}.notes.md"));
+        // What a killed gh release create of bana's left: the notes it sent.
+        let sent = std::fs::read_to_string(&notes_file).ok();
+        let (sha, build, text, title, makes_tag) = {
             let mut inner = self.lock();
             let r = inner.releases.get_mut(tag).ok_or("the release is gone")?;
             // bana split moved the releases since it was made: its notes were for the other.
@@ -2960,35 +3302,40 @@ impl Shared {
                 self.save_release(r);
                 return Err(why);
             }
+            // Once gh was sent notes, GitHub may have the files: CHANGELOG.md keeps its day.
+            if sent.is_none() || r.day.is_none() {
+                r.day = Some(today());
+                self.save_release(r);
+            }
             let n = r.notes.clone().unwrap_or_default();
-            (r.sha.clone(), r.build, n.text, n.title)
+            (r.sha.clone(), r.build, n.text, n.title, r.makes_tag)
         };
-        let dist = self.build_dir(build).join("dist");
+        // A public release: what the owner wrote first, as CHANGELOG.md holds it too.
+        let holds = |what: &str, t: &str| {
+            match s.public_release() {
+            Some(public) => match release::leak(t.as_bytes(), &self.needles()) {
+                Some(found) => Err(format!(
+                    "the release's {what} {found}, and {public} is public: nothing was published (edit them on bana's page)"
+                )),
+                None => Ok(()),
+            },
+            None => Ok(()),
+        }
+        };
+        holds("title holds", title.as_deref().unwrap_or(""))?;
+        holds("notes hold", &text)?;
+        let dist = self.package_dir(build, tag);
         let log = s.dir.join("releases").join(format!("{tag}.log"));
 
-        self.progress(tag, "checking the files against SHA256SUMS");
-        let at = dist.clone();
-        let manifest =
-            tokio::task::spawn_blocking(move || -> Result<Vec<(String, String)>, String> {
-                let sums = std::fs::read_to_string(at.join("SHA256SUMS"))
-                    .map_err(|e| format!("SHA256SUMS: {e}"))?;
-                let mut manifest = release::manifest(&sums)?;
-                for (hash, name) in &manifest {
-                    let got = crate::artifacts::sha256(&at.join(name))
-                        .map_err(|e| format!("{name}: {e}"))?;
-                    if got != *hash {
-                        return Err(format!(
-                            "{name} changed since build #{build}: nothing was published"
-                        ));
-                    }
-                }
-                let own = crate::artifacts::sha256(&at.join("SHA256SUMS"))
-                    .map_err(|e| format!("SHA256SUMS: {e}"))?;
-                manifest.push((own, "SHA256SUMS".into()));
-                Ok(manifest)
-            })
-            .await
-            .map_err(|e| e.to_string())??;
+        self.progress(tag, "making the package");
+        let manifest = self.make_package(tag).await?;
+        {
+            let mut inner = self.lock();
+            if let Some(r) = inner.releases.get_mut(tag) {
+                r.package = Some(self.packaged(build, r.rev(), tag, &manifest));
+                self.save_release(r);
+            }
+        }
         let upload: Vec<String> = manifest.iter().map(|(_, n)| n.clone()).collect();
         let files = &upload[..upload.len() - 1];
 
@@ -3023,15 +3370,21 @@ impl Shared {
             .git(&args, 60)
             .await
             .map_err(|e| format!("git ls-remote: {e}"))?;
-        match release::peeled(&listed, tag) {
-            Some(at) if at == sha => {}
+        let tagged = match release::peeled(&listed, tag) {
+            Some(at) if at == sha => true,
+            Some(_) if makes_tag => {
+                return Err(format!(
+                    "{tag} is on GitHub already, at another commit than build #{build}'s: nothing was published"
+                ))
+            }
             Some(_) => {
                 return Err(format!(
                     "{tag} moved since build #{build}: nothing was published"
                 ))
             }
+            None if makes_tag => false,
             None => return Err(format!("{tag} is not on origin: nothing was published")),
-        }
+        };
 
         self.progress(tag, "checking the previous release");
         match self.find_changes(tag, &sha).await {
@@ -3049,9 +3402,6 @@ impl Shared {
             Err(e) => eprintln!("bana daemon: {tag}: the previous release: {e}"),
         }
 
-        // What a killed gh release create of bana's left: the notes it sent.
-        let notes_file = s.dir.join("releases").join(format!("{tag}.notes.md"));
-        let sent = std::fs::read_to_string(&notes_file).ok();
         let mut deleted = 0;
         loop {
             self.progress(tag, "looking for the release on GitHub");
@@ -3127,15 +3477,12 @@ impl Shared {
         platforms.sort();
         let install = release::install(&s.release_repo, tag, files, &platforms);
         let body = release::body(&text, tested.as_deref(), install.as_deref());
-        if let Some(public) = s.public_release() {
-            // What the release's page says: its title and its notes, as gh sends them.
-            for (what, t) in [("title holds", &title), ("notes hold", &body)] {
-                if let Some(found) = release::leak(t.as_bytes(), &self.needles()) {
-                    return Err(format!(
-                        "the release's {what} {found}, and {public} is public: nothing was published (edit them on bana's page)"
-                    ));
-                }
-            }
+        // The rest of the release's page, as gh sends it.
+        holds("title holds", &title)?;
+        holds("notes hold", &body)?;
+        if !tagged {
+            self.progress(tag, &format!("making the tag {tag}"));
+            self.make_tag(tag, &sha, &title).await?;
         }
         std::fs::write(&notes_file, body).map_err(|e| format!("{}: {e}", notes_file.display()))?;
         let public = s.public_release().is_some();
@@ -3204,7 +3551,7 @@ impl Shared {
         }
     }
 
-    /// `gh release create` from dist/, kept awake on macOS, stopped after
+    /// `gh release create` from the package, kept awake on macOS, stopped after
     /// the publish timeout (Publish again cleans up the draft it leaves).
     async fn create(&self, args: &[String], dist: &Path, log: &Path) -> Result<String, String> {
         let s = &self.settings;
@@ -3823,6 +4170,12 @@ impl Shared {
             let rules = &self.settings.rules;
             for a in watch::decide(&changes, rules, &pushed, &built, &queue, running.as_ref()) {
                 match a {
+                    // The tag Publish made: its release has its build already.
+                    Action::Enqueue { git_ref, sha, .. }
+                        if git_ref
+                            .strip_prefix("refs/tags/")
+                            .and_then(|t| inner.releases.get(t))
+                            .is_some_and(|r| r.makes_tag && r.sha == sha) => {}
                     Action::Enqueue { git_ref, sha, tier } => {
                         self.enqueue(
                             inner,
@@ -4564,7 +4917,8 @@ impl Shared {
     /// A green build's uploads into its `dist/` ([`crate::artifacts`]), then
     /// the project's installer for them (`bana installer dist --label
     /// <tier>-<sha10>`, or `--tag` for a tag), from the built commit's
-    /// bana.conf. Once that is made, the zips go: each file is kept once.
+    /// bana.conf; files without an archive to install get SHA256SUMS alone,
+    /// over those release.files takes. Once that is made, the zips go: each file is kept once.
     /// A problem is the build's `dist.problem`, never its result.
     async fn collect(&self, id: u64) {
         let dir = self.build_dir(id);
@@ -4592,11 +4946,26 @@ impl Shared {
         };
         if c.problem.is_none() && !c.files.is_empty() {
             // Archives an installer can install: else the files are just files.
-            if c.files.iter().any(|f| f.platform.is_some()) {
-                if let Err(e) = self.installer(id, &req).await {
-                    eprintln!("bana daemon: build {id}: {e}");
-                    dist.problem = Some(e);
+            let made = if c.files.iter().any(|f| f.platform.is_some()) {
+                self.installer(id, "dist", &installer_for(&req), &[]).await
+            } else {
+                let conf = self.conf_at(&req.sha).await;
+                let globs = release::conf_value(&conf, "release.files").unwrap_or("*".into());
+                let globs = watch::patterns(&globs);
+                let names = c.files.iter().map(|f| f.name.clone());
+                let names: Vec<String> = names.filter(|n| watch::matches(&globs, n)).collect();
+                let at = dir.join("dist");
+                match names.is_empty() {
+                    true => Ok(()),
+                    false => tokio::task::spawn_blocking(move || write_sums(&at, names))
+                        .await
+                        .map_err(|e| e.to_string())
+                        .and_then(|r| r.map(|_| ())),
                 }
+            };
+            if let Err(e) = made {
+                eprintln!("bana daemon: build {id}: {e}");
+                dist.problem = Some(e);
             }
             dist.files = dist_entries(&dir.join("dist"));
             if dist.problem.is_none() {
@@ -4625,27 +4994,25 @@ impl Shared {
         self.publish(&inner);
     }
 
-    /// `bana installer dist …` in the build's directory, as `bana ci` runs.
-    async fn installer(&self, id: u64, req: &Request) -> Result<(), String> {
+    /// `bana installer <into> …` in the build's directory, as `bana ci` runs.
+    /// The bana.conf is src's, checked out at the build's commit, unless
+    /// `env` names another.
+    async fn installer(
+        &self,
+        id: u64,
+        into: &str,
+        how: &[String; 2],
+        env: &[(&str, String)],
+    ) -> Result<(), String> {
         let s = &self.settings;
-        let how = match req.git_ref.strip_prefix("refs/tags/") {
-            Some(tag) => ["--tag".to_string(), tag.to_string()],
-            None => {
-                let sha: String = req.sha.chars().take(10).collect();
-                let label = match req.tier.as_str() {
-                    "" => sha,
-                    t => format!("{t}-{sha}"),
-                };
-                ["--label".to_string(), label]
-            }
-        };
         // The release repo is the daemon's, never the built commit's bana.conf's.
         let run = Command::new(&s.bash)
             .arg(&s.script)
-            .args(["installer", "dist"])
-            .args(&how)
+            .args(["installer", into])
+            .args(how)
             .env_clear()
             .envs(s.child_env(id))
+            .envs(env.iter().map(|(k, v)| (k, v)))
             .env("BANA_RELEASE_REPO", &s.release_repo)
             .current_dir(self.build_dir(id))
             .stdin(Stdio::null())
@@ -5127,6 +5494,7 @@ impl Shared {
             let dir = self.build_dir(id);
             let _ = std::fs::remove_dir_all(dir.join("artifacts"));
             let _ = std::fs::remove_dir_all(dir.join("dist"));
+            let _ = std::fs::remove_dir_all(dir.join("package"));
             if let Some(d) = inner.records.get_mut(&id).and_then(|r| r.dist.as_mut()) {
                 if !d.removed && !d.files.is_empty() {
                     d.removed = true;
@@ -5305,6 +5673,87 @@ fn newest_failed(records: &BTreeMap<u64, Record>) -> Option<u64> {
         .map(|r| r.request.id)
 }
 
+/// What `bana installer` makes for a build: a tag's own, else one labelled
+/// `<tier>-<sha10>`.
+fn installer_for(req: &Request) -> [String; 2] {
+    if let Some(tag) = req.git_ref.strip_prefix("refs/tags/") {
+        return ["--tag".into(), tag.into()];
+    }
+    let sha: String = req.sha.chars().take(10).collect();
+    let label = match req.tier.as_str() {
+        "" => sha,
+        t => format!("{t}-{sha}"),
+    };
+    ["--label".into(), label]
+}
+
+/// SHA256SUMS in `dir` over `names`, by name, as `bana installer` writes it:
+/// each one's sha256 and name.
+fn write_sums(dir: &Path, mut names: Vec<String>) -> Result<Vec<(String, String)>, String> {
+    names.sort();
+    let (mut manifest, mut text) = (Vec::new(), String::new());
+    for name in names {
+        let sum = crate::artifacts::sha256(&dir.join(&name)).map_err(|e| format!("{name}: {e}"))?;
+        text.push_str(&format!("{sum}  {name}\n"));
+        manifest.push((sum, name));
+    }
+    let part = dir.join("SHA256SUMS.part");
+    std::fs::write(&part, text)
+        .and_then(|()| std::fs::rename(&part, dir.join("SHA256SUMS")))
+        .map_err(|e| format!("SHA256SUMS: {e}"))?;
+    Ok(manifest)
+}
+
+/// A build's release files (its SHA256SUMS lists them) into `to`, made anew,
+/// but for its installers: each checked, and hard-linked where it can be. The
+/// names; none for a build that uploaded nothing.
+fn copy_release(dist: &Path, to: &Path, build: u64) -> Result<Vec<String>, String> {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).map_err(|e| format!("{}: {e}", to.display()))?;
+    if !dist.is_dir() {
+        return Ok(vec![]);
+    }
+    let sums = std::fs::read_to_string(dist.join("SHA256SUMS"))
+        .map_err(|e| format!("build #{build}'s SHA256SUMS: {e}"))?;
+    let mut names = Vec::new();
+    for (hash, name) in release::manifest(&sums)? {
+        let from = dist.join(&name);
+        let got = crate::artifacts::sha256(&from).map_err(|e| format!("{name}: {e}"))?;
+        if got != hash {
+            return Err(format!(
+                "{name} changed since build #{build}: nothing was published"
+            ));
+        }
+        if name == "install.sh" || name == "install.ps1" {
+            continue;
+        }
+        let into = to.join(&name);
+        std::fs::hard_link(&from, &into)
+            .or_else(|_| std::fs::copy(&from, &into).map(|_| ()))
+            .map_err(|e| format!("{name}: {e}"))?;
+        names.push(name);
+    }
+    Ok(names)
+}
+
+fn today() -> String {
+    package::day(&actlog::utc(now())).to_string()
+}
+
+/// Whether the owner can make a release from a build: it passed, and what it
+/// uploaded, if anything, is there with its SHA256SUMS.
+fn releasable(rec: &Record) -> Result<(), String> {
+    let id = rec.request.id;
+    if rec.request.is_fix() {
+        return Err(format!("build #{id} is a fix's round: push the fix first"));
+    }
+    match (release_outcome(rec), &rec.dist) {
+        (None, _) => Err(format!("build #{id} has not ended yet")),
+        (Some(_), None) if rec.build.state == BuildState::Success => Ok(()),
+        (Some(outcome), _) => outcome,
+    }
+}
+
 /// What a build of a release's tag says for it, once it has ended: Ok when
 /// it passed with files for a release (SHA256SUMS lists them), else why not.
 fn release_outcome(rec: &Record) -> Option<Result<(), String>> {
@@ -5318,14 +5767,9 @@ fn release_outcome(rec: &Record) -> Option<Result<(), String>> {
                 "files not collected: {}",
                 d.problem.as_deref().unwrap_or_default()
             )),
-            Some(d)
-                if d.files.iter().any(|f| f.name == "SHA256SUMS")
-                    && d.files.iter().any(|f| f.release && f.name != "SHA256SUMS") =>
-            {
-                Ok(())
-            }
+            Some(d) if d.has_release() => Ok(()),
             Some(_) => Err(
-                "no files for a release: no SHA256SUMS (an archive per platform, release.files)"
+                "no files for a release: no SHA256SUMS (release.files in bana.conf names them)"
                     .into(),
             ),
         },
@@ -5723,14 +6167,18 @@ pub(crate) mod tests {
     /// (setsid, nohup), carrying the marker, and records their pids. While
     /// `stall` exists, it stops after a job's first line. The `files` fixture
     /// (build 10 of the artifacts fixtures) leaves that build's uploads in
-    /// `artifacts/<id>/`, as does any fixture while `artifacts` exists.
-    /// `installer` records its arguments, then writes an install.sh and a
+    /// `artifacts/<id>/`, as does any fixture while `artifacts` exists, and
+    /// `plain` leaves files without an archive to install.
+    /// `installer` records its arguments (`installer.<id>`, or `packager.<id>`
+    /// for a release's package), then writes an install.sh and a
     /// SHA256SUMS of it and the tar.gz, or fails while `installer-fails` exists.
     const BANA: &str = r#"ctl='CTL'; fx='FX'
 if [[ $1 == installer ]]; then
   b=${BANA_BUILD##*-}
-  printf '%s\n' "$@" "$BANA_PROJECT_ROOT" "$PWD" >"$ctl/installer.$b"
-  printf '%s\n' "${BANA_RELEASE_REPO-unset}" >"$ctl/installer-release.$b"
+  if [[ $2 == dist ]]; then to=installer; else to=packager; fi
+  printf '%s\n' "$@" "$BANA_PROJECT_ROOT" "$PWD" >"$ctl/$to.$b"
+  printf '%s\n' "${BANA_RELEASE_REPO-unset}" >"$ctl/$to-release.$b"
+  [[ -z ${BANA_CONFIG:-} ]] || cp "$BANA_CONFIG" "$ctl/$to-conf.$b"
   [[ ! -e $ctl/installer-fails ]] || { echo "bana installer: install.name: not 'a b'" >&2; exit 1; }
   echo '#!/bin/sh' >"$2/install.sh"
   (cd "$2" && { sha256sum install.sh *.tar.gz 2>/dev/null || shasum -a 256 install.sh *.tar.gz; }) >"$2/SHA256SUMS"
@@ -5778,6 +6226,9 @@ done <"$fx/$f.jsonl"
 if [[ $f == files || -e $ctl/artifacts ]]; then
   mkdir -p "artifacts/$b"
   cp -R "$fx/../artifacts/b10/artifacts/10/." "artifacts/$b/"
+elif [[ $f == plain ]]; then
+  mkdir -p "artifacts/$b"
+  cp -R "$fx/../artifacts/plain/artifacts/12/." "artifacts/$b/"
 fi
 case $f in fail | syntax) exit 1 ;; esac
 exit 0
@@ -5791,7 +6242,8 @@ exit 0
     /// and `gh-slow` say its FAKE_GH_FAIL_AT and FAKE_GH_SLOW. The open pull
     /// requests' labels are `labels` (`7 bana` a line), and `pull.7` is
     /// request 7's head (`o/r <sha> <branch>`); `gh-labels-stay` refuses to
-    /// take one off. Those calls go to `gh-labels.log`.
+    /// take one off. Those calls go to `gh-labels.log`. `releases.json` is
+    /// the API's list of releases.
     const GH: &str = "#!/bin/sh
 ctl='CTL'
 if [ \"$1 $2\" = 'auth token' ]; then echo gho_fromgh; exit 0; fi
@@ -5811,6 +6263,7 @@ case \"$*\" in *target_url=*)
   fi ;;
 esac
 case \"$*\" in
+  *'/releases?'*) cat \"$ctl/releases.json\" 2>/dev/null || echo '[]'; exit 0 ;;
   *'/issues?'*) echo \"$*\" >>\"$ctl/gh-labels.log\"; cat \"$ctl/labels\" 2>/dev/null; exit 0 ;;
   */pulls/*) n=${2##*/}; cat \"$ctl/pull.$n\"; exit ;;
   *'-X DELETE '*/labels/*)
@@ -8872,6 +9325,15 @@ exec git \"$@\"
         rel(d, tag).unwrap()
     }
 
+    /// Its package, once it is made (or was not: `error`).
+    async fn packaged(d: &Daemon, tag: &str) -> Package {
+        until(&format!("{tag}'s package"), || {
+            rel(d, tag).is_some_and(|r| !r.seed && r.package.is_some() && !r.wants_package())
+        })
+        .await;
+        rel(d, tag).unwrap().package.unwrap()
+    }
+
     /// Publish, with `rev`, until it has ended.
     async fn publish_now(d: &Daemon, tag: &str, rev: u64) -> Release {
         d.publish_release(tag, rev).unwrap();
@@ -8939,6 +9401,7 @@ exec git \"$@\"
             "gh release list -R o/r --exclude-drafts -L 100 --json tagName,isPrerelease\n"
         );
 
+        packaged(&d, "v0.1.0").await;
         let v = d.release("v0.1.0").unwrap();
         let tar = "demo-nightly-abc123-linux-x64.tar.gz";
         let names: Vec<&str> = v["files"]
@@ -8947,7 +9410,11 @@ exec git \"$@\"
             .iter()
             .map(|f| f["name"].as_str().unwrap())
             .collect();
-        assert_eq!(names, ["SHA256SUMS", tar, "install.sh"], "{v}");
+        assert_eq!(
+            names,
+            ["CHANGELOG.md", "README.md", tar, "install.sh", "SHA256SUMS"],
+            "{v}"
+        );
         assert_eq!(v["not_built"], json!(["linux-arm64", "macos-arm64"]));
         assert_eq!(
             (&v["title"], &v["default_title"]),
@@ -9001,13 +9468,14 @@ exec git \"$@\"
         assert_eq!(
             std::fs::read_to_string(store.join("argv")).unwrap(),
             format!(
-                "release\ncreate\nv0.1.0\n-R\no/r\n--verify-tag\n--title\nExample 0.1\n--notes-file\n{}\n--latest\ninstall.sh\n{tar}\nSHA256SUMS\n",
+                "release\ncreate\nv0.1.0\n-R\no/r\n--verify-tag\n--title\nExample 0.1\n--notes-file\n{}\n--latest\nCHANGELOG.md\nREADME.md\n{tar}\ninstall.sh\nSHA256SUMS\n",
                 notes_file.display()
             )
         );
         // Every file SHA256SUMS lists, and SHA256SUMS.
         let sums =
-            std::fs::read_to_string(p.dir.join(format!("builds/{id}/dist/SHA256SUMS"))).unwrap();
+            std::fs::read_to_string(p.dir.join(format!("builds/{id}/package/v0.1.0/SHA256SUMS")))
+                .unwrap();
         let mut listed: Vec<&str> = sums
             .lines()
             .filter_map(|l| l.split_whitespace().nth(1))
@@ -9071,6 +9539,255 @@ exec git \"$@\"
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn the_owner_makes_a_release_from_a_build_and_publish_makes_its_tag() {
+        use release::State;
+        let p = Project::new("made");
+        let d = start(&p, "daemon.tags = v*\n").await;
+        let src = p.dir.join("src");
+        git(&src, &["config", "user.name", "Ada"]);
+        git(&src, &["config", "user.email", "ada@example.com"]);
+        assert!(matches!(
+            d.make_release("v0.1.0", None).await,
+            Err(release::Error::Refused(_))
+        ));
+        std::fs::write(p.work.join("README.md"), "# Wid\n").unwrap();
+        let log = "# Changelog\n\n## v0.0.9\n\n- before bana\n";
+        std::fs::write(p.work.join("CHANGELOG.md"), log).unwrap();
+        let conf = "install.name = wid\n";
+        std::fs::write(p.work.join(".github/bana.conf"), conf).unwrap();
+        let a = p.commit("files", "Packages (#3)");
+        p.push("main");
+        poll(&d).await;
+        assert_eq!(finished(&d, 1).await.build.state, BuildState::Success);
+        // A later build, which failed, and one that passed with no files.
+        p.commit("fail", "broken");
+        p.push("main");
+        poll(&d).await;
+        finished(&d, 2).await;
+        p.commit("pass", "no files");
+        std::fs::remove_file(p.work.join("README.md")).unwrap();
+        std::fs::remove_file(p.work.join("CHANGELOG.md")).unwrap();
+        let c = p.commit("pass", "no texts");
+        p.push("main");
+        poll(&d).await;
+        finished(&d, 3).await;
+
+        assert_eq!(d.next_version().await.unwrap(), "v0.1.0");
+        for (tag, build, why) in [
+            (
+                "latest",
+                None,
+                "\"latest\" is not a version: v0.2.0, or v0.2.0-rc1 for a prerelease",
+            ),
+            (
+                "../v1.0",
+                None,
+                "\"../v1.0\" is not a version: v0.2.0, or v0.2.0-rc1 for a prerelease",
+            ),
+            ("v0.1.0", Some(9), "no build 9"),
+        ] {
+            let e = d.make_release(tag, build).await.unwrap_err();
+            assert_eq!(e.to_string(), why);
+        }
+        let e = d.make_release("v0.1.0", Some(2)).await.unwrap_err();
+        assert!(e.to_string().starts_with("build #2 failed"), "{e}");
+
+        // The newest build with files, though a newer one passed.
+        let v = d.make_release("v0.1.0", None).await.unwrap();
+        assert_eq!(
+            (&v["build"], &v["sha"], &v["ref"], &v["state"]),
+            (&json!(1), &json!(a), &json!("main"), &json!("asking"))
+        );
+        let made = packaged(&d, "v0.1.0").await;
+        assert_eq!((made.build, made.rev, made.error), (1, 1, None));
+        let dir = p.dir.join("builds/1/package/v0.1.0");
+        let read = |name: &str| std::fs::read_to_string(dir.join(name)).unwrap();
+        let tar = "demo-nightly-abc123-linux-x64.tar.gz";
+        let names: Vec<&str> = made.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["CHANGELOG.md", "README.md", tar, "install.sh", "SHA256SUMS"]
+        );
+        assert_eq!(made.files[2].platform.as_deref(), Some("linux-x64"));
+        assert_eq!(read("README.md"), "# Wid\n");
+        let day = today();
+        let section = format!("## v0.1.0 - {day}\n\n### Pull requests\n\n- Packages (#3)\n");
+        let text = read("CHANGELOG.md");
+        assert!(
+            text.starts_with(&format!("# Changelog\n\n{section}")),
+            "{text}"
+        );
+        assert!(text.ends_with("\n\n## v0.0.9\n\n- before bana\n"), "{text}");
+        // The installer is the version's, of the built commit's bana.conf,
+        // though src is at another commit now.
+        assert!(p.read("packager.1").contains("\n--tag\nv0.1.0\n"));
+        assert_eq!(p.read("packager-conf.1"), conf);
+        for (hash, name) in release::manifest(&read("SHA256SUMS")).unwrap() {
+            assert_eq!(crate::artifacts::sha256(&dir.join(&name)).unwrap(), hash);
+        }
+        // The build's own files are as they were, and one of the package downloads.
+        assert!(!p.dir.join("builds/1/dist/README.md").exists());
+        assert_eq!(
+            d.package_file("v0.1.0", "README.md"),
+            Some(dir.join("README.md"))
+        );
+        for bad in ["../bana.conf", "nope", ""] {
+            assert_eq!(d.package_file("v0.1.0", bad), None, "{bad}");
+        }
+        let v = d.release("v0.1.0").unwrap();
+        assert_eq!(
+            (&v["dir"], &v["package"], &v["makes_tag"], &v["title"]),
+            (
+                &json!(dir),
+                &json!(true),
+                &json!(true),
+                &json!("wid v0.1.0")
+            )
+        );
+        assert_eq!(actlog::tray_view(&[d.summary()], &[]).title, "🧱 v0.1.0?");
+
+        // Newer notes: the package's CHANGELOG.md has them.
+        d.save_notes("v0.1.0", "Packages for all.\n", None, 1, "you")
+            .unwrap();
+        assert_eq!(packaged(&d, "v0.1.0").await.rev, 2);
+        assert!(read("CHANGELOG.md").contains(&format!("## v0.1.0 - {day}\n\nPackages for all.\n")));
+
+        // Nothing is on GitHub yet: no tag, no release. A create that fails
+        // leaves the tag, and Publish again takes it.
+        let tags = || git(&p.work, &["ls-remote", "--tags", "origin"]);
+        assert_eq!(tags(), "");
+        assert!(!p.read("gh-release.log").contains("release create"));
+        std::fs::write(p.flag("gh-fail-at"), "create").unwrap();
+        let r = publish_now(&d, "v0.1.0", 2).await;
+        assert_eq!(r.state, State::Failed);
+        assert!(
+            tags().contains(&format!("{a}\trefs/tags/v0.1.0^{{}}")),
+            "{}",
+            tags()
+        );
+        p.set("gh-fail-at", false);
+        // The tag it made starts no build of its own.
+        poll(&d).await;
+        assert_eq!(tag_build(&d, "v0.1.0"), None);
+        let before = tags();
+        let r = publish_now(&d, "v0.1.0", 2).await;
+        assert_eq!((r.state, r.reason.as_deref()), (State::Published, None));
+        assert_eq!(tags(), before, "the same tag");
+        let argv = std::fs::read_to_string(p.flag("releases/v0.1.0/argv")).unwrap();
+        assert!(argv.contains("\n--verify-tag\n"), "{argv}");
+        assert!(
+            argv.ends_with(&format!(
+                "\n--latest\nCHANGELOG.md\nREADME.md\n{tar}\ninstall.sh\nSHA256SUMS\n"
+            )),
+            "{argv}"
+        );
+        let subject = ["tag", "-l", "--format=%(contents:subject)", "v0.1.0"];
+        assert_eq!(git(&src, &subject), "wid v0.1.0");
+
+        // Published, or a tag of another commit: the next version.
+        for build in [1, 3] {
+            let e = d.make_release("v0.1.0", Some(build)).await.unwrap_err();
+            assert_eq!(e.to_string(), "v0.1.0 is published: pick the next version");
+        }
+        git(&p.work, &["tag", "-a", "-m", "x", "v0.1.1", &a]);
+        git(&p.work, &["push", "-q", "origin", "refs/tags/v0.1.1"]);
+        git(&src, &["fetch", "-q", "--tags"]);
+        let e = d.make_release("v0.1.1", Some(3)).await.unwrap_err();
+        assert!(
+            e.to_string()
+                .starts_with("v0.1.1 is a tag already, of commit "),
+            "{e}"
+        );
+
+        // A build with no files: a README and a CHANGELOG, bana's own here,
+        // over the earlier releases' notes from GitHub.
+        assert_eq!(d.next_version().await.unwrap(), "v0.2.0");
+        std::fs::write(
+            p.flag("releases.json"),
+            r#"[{"tag_name":"v0.1.0","body":"Packages for all.\n\n## Tested\n\n| Standard |\n","published_at":"2026-10-02T04:39:03Z"}]"#,
+        )
+        .unwrap();
+        let v = d.make_release("v0.2.0", Some(3)).await.unwrap();
+        assert_eq!((&v["build"], &v["sha"]), (&json!(3), &json!(c)));
+        let made = packaged(&d, "v0.2.0").await;
+        assert_eq!(made.error, None);
+        let names: Vec<&str> = made.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["CHANGELOG.md", "README.md", "SHA256SUMS"]);
+        let dir = p.dir.join("builds/3/package/v0.2.0");
+        let text = std::fs::read_to_string(dir.join("CHANGELOG.md")).unwrap();
+        assert!(
+            text.starts_with(&format!("# Changelog\n\n## v0.2.0 - {day}\n"))
+                && text.ends_with("\n\n## v0.1.0 - 2026-10-02\n\nPackages for all.\n"),
+            "{text}"
+        );
+        let text = std::fs::read_to_string(dir.join("README.md")).unwrap();
+        assert!(
+            text.starts_with("# wid v0.2.0\n\n## Check the files\n"),
+            "{text}"
+        );
+        assert!(!p.flag("packager.3").exists(), "nothing to install");
+        let r = publish_now(&d, "v0.2.0", 1).await;
+        assert_eq!((r.state, r.reason.as_deref()), (State::Published, None));
+        d.shutdown().await;
+        p.remove();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn files_without_an_archive_are_a_release_too() {
+        use release::State;
+        let p = Project::new("plain");
+        let d = start(&p, "daemon.tags = v*\n").await;
+        let conf = "release.files = *.dmg\nrelease.readme = docs/GET.txt\n";
+        std::fs::write(p.work.join(".github/bana.conf"), conf).unwrap();
+        p.commit("plain", "an app");
+        p.tag("v0.1.0");
+        poll(&d).await;
+        let id = tag_build(&d, "v0.1.0").unwrap();
+        let rec = finished(&d, id).await;
+        let files = rec.dist.unwrap().files;
+        let listed: Vec<(&str, bool)> =
+            files.iter().map(|f| (f.name.as_str(), f.release)).collect();
+        assert_eq!(
+            listed,
+            [
+                ("Demo.dmg", true),
+                ("SHA256SUMS", true),
+                ("build.log", false)
+            ]
+        );
+        assert!(!p.flag(&format!("installer.{id}")).exists());
+        rel_in(&d, "v0.1.0", State::Asking).await;
+        // release.readme names a file the commit lacks: said, and not published.
+        let made = packaged(&d, "v0.1.0").await;
+        let why = made.error.unwrap();
+        assert!(
+            why.starts_with("release.readme: no docs/GET.txt at "),
+            "{why}"
+        );
+        assert_eq!(d.release("v0.1.0").unwrap()["package_error"], json!(why));
+        let r = publish_now(&d, "v0.1.0", 1).await;
+        assert_eq!((r.state, r.reason.clone()), (State::Failed, Some(why)));
+        std::fs::create_dir_all(p.work.join("docs")).unwrap();
+        std::fs::write(p.work.join("docs/GET.txt"), "Open it.\n").unwrap();
+        p.commit("plain", "an app, and how to get it");
+        p.tag("v0.1.0");
+        poll(&d).await;
+        let id = tag_build(&d, "v0.1.0").unwrap();
+        finished(&d, id).await;
+        rel_in(&d, "v0.1.0", State::Asking).await;
+        let made = packaged(&d, "v0.1.0").await;
+        let names: Vec<&str> = made.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["CHANGELOG.md", "Demo.dmg", "README.txt", "SHA256SUMS"]
+        );
+        let r = publish_now(&d, "v0.1.0", r.rev() + 1).await;
+        assert_eq!((r.state, r.reason.as_deref()), (State::Published, None));
+        d.shutdown().await;
+        p.remove();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_split_projects_release_goes_to_its_public_repo() {
         use release::State;
         let p = Project::new("public");
@@ -9080,6 +9797,7 @@ exec git \"$@\"
         )
         .await;
         let first = git(&p.work, &["rev-parse", "HEAD"]);
+        std::fs::write(p.work.join("README.md"), "the secret plan\n").unwrap();
         let a = p.commit("files", "Packages for all (#7)");
         p.push("main");
         p.tag("v0.1.0");
@@ -9100,6 +9818,11 @@ exec git \"$@\"
             (&v["public_repo"], &v["check"]["missing_prs"]),
             (&json!("o/r-releases"), &json!([]))
         );
+        // The private README and changelog stay private: bana's own go out.
+        assert_eq!(packaged(&d, "v0.1.0").await.error, None);
+        let readme = p.dir.join(format!("builds/{id}/package/v0.1.0/README.md"));
+        let readme = std::fs::read_to_string(readme).unwrap();
+        assert!(!readme.contains("secret"), "{readme}");
         // The installer downloads from the public repo: the daemon says so, not bana.conf.
         assert_eq!(p.read(&format!("installer-release.{id}")), "o/r-releases\n");
         // A file that names the private repo (or a build's path) stops the publish.
@@ -9260,6 +9983,7 @@ exec git \"$@\"
         let id = tag_build(&d, "v0.1.0").unwrap();
         finished(&d, id).await;
         rel_in(&d, "v0.1.0", State::Asking).await;
+        packaged(&d, "v0.1.0").await;
         let lines = || p.read("gh-release.log").lines().count();
         let creates = || p.read("gh-release.log").matches("release create").count();
 
@@ -9366,21 +10090,21 @@ exec git \"$@\"
         let tar = "demo-nightly-abc123-linux-x64.tar.gz";
         std::fs::write(
             p.flag("releases/v0.1.0/assets"),
-            format!("SHA256SUMS\n{tar}\ninstall.sh\n"),
+            format!("CHANGELOG.md\nREADME.md\nSHA256SUMS\n{tar}\ninstall.sh\n"),
         )
         .unwrap();
         let r = publish_now(&d, "v0.1.0", 1).await;
         assert_eq!(r.reason.as_deref(), Some(why.as_str()), "no digests");
-        let dist = p.dir.join(format!("builds/{id}/dist"));
+        let dist = p.dir.join(format!("builds/{id}/package/v0.1.0"));
         let digest = |name: &str| {
             let h = crate::artifacts::sha256(&dist.join(name)).unwrap();
             format!("{name} sha256:{h}\n")
         };
         let other = format!("{tar} sha256:{}\n", "0".repeat(64));
-        let right = [digest("SHA256SUMS"), digest(tar), digest("install.sh")];
+        let right = ["CHANGELOG.md", "README.md", "SHA256SUMS", "install.sh", tar].map(digest);
         std::fs::write(
             p.flag("releases/v0.1.0/digests"),
-            format!("{}{}{other}", right[0], right[2]),
+            format!("{}{other}", right[..4].concat()),
         )
         .unwrap();
         let r = publish_now(&d, "v0.1.0", 1).await;
