@@ -862,6 +862,8 @@ check "sd_only: text, as a terminal shows it" same "$(cat "$T/out")" "$(printf '
 
 # A line passes as act says it, before the next one comes (mawk would wait for a full buffer).
 mkfifo "$T/sd-fifo"
+# Emptied first: the reader truncates it only once the FIFO opens, after the wait below may look.
+: >"$T/out"
 sdx 'sd_only json sd "" /dev/null' <"$T/sd-fifo" >"$T/out" &
 p=$!
 exec 7>"$T/sd-fifo"
