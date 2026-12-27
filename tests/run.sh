@@ -904,8 +904,9 @@ sdx 'sd_args=(x -e "$PWD/.github/bana.conf" --secret-file="$FAKE_STATE/act-linux
 check "sd_files: the files act reads, as they are here" same "$(tr '\n' ' ' <"$T/out")" "$PWD/.github/bana.conf $FAKE_STATE/act-linux "
 # sd_wait: PID's own status, also when a signal bash traps cuts wait short and PID ends during
 # the trap (a cancel's second signal, as the container's act stops); a child's own signal kept.
-sdx 'trap "sleep 1" TERM; (sleep 0.5; exit 3) & c=$!; (sleep 0.1; kill -TERM $$) & sd_wait "$c" && st=0 || st=$?; echo "$st"
-  trap - TERM; (sh -c "kill -TERM \$\$") & c=$!; sd_wait "$c" && st=0 || st=$?; echo "$st"' >"$T/out" 2>&1
+# (bash 3.2 notes a job a signal ended on stderr, as bana's callers drop it.)
+sdx 'trap "sleep 1" TERM; (sleep 0.5; exit 3) & c=$!; (sleep 0.1; kill -TERM $$) & sd_wait "$c" 2>/dev/null && st=0 || st=$?; echo "$st"
+  trap - TERM; (sh -c "kill -TERM \$\$") & c=$!; sd_wait "$c" 2>/dev/null && st=0 || st=$?; echo "$st"' >"$T/out" 2>&1
 check "sd_wait: its own status after a trap cut wait short; a child's own signal, kept" same "$(tr '\n' ' ' <"$T/out")" "3 143 "
 
 # The jobs the containers' acts ran (their -j), in turn.
