@@ -867,7 +867,7 @@ printf '{"type":"result","subtype":"success","is_error":false,"num_turns":3,"tot
             inner
                 .records
                 .values()
-                .any(|r| r.request.sha == commit && r.request.fix.is_none())
+                .any(|r| r.request.sha == commit && r.request.is_whole())
         })
         .await;
         d.open_issue(12).await.unwrap();

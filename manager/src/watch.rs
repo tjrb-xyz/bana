@@ -354,7 +354,8 @@ pub struct Request {
     /// when a re-run or a retry is queued (the build it runs again had it).
     pub before: Option<String>,
     /// A fix's build (its sha7), and a retry of one: the job it runs
-    /// (`bana ci -j`) and its round.
+    /// (`bana ci -j`) and its round. A manual build of one job (from the page)
+    /// has `job` alone.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fix: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -404,6 +405,19 @@ impl Request {
         self.fix.is_some()
     }
 
+    /// A manual build of one job (and the jobs it needs), not the whole
+    /// workflow: it posts its jobs' statuses but not the build's, moves no
+    /// green, counts as built nowhere and is no release's. A round, which runs
+    /// one job too, is [`Self::is_fix`] instead.
+    pub fn is_partial(&self) -> bool {
+        self.job.is_some() && !self.is_fix()
+    }
+
+    /// The commit's own build, every job of it: neither a round nor one job.
+    pub fn is_whole(&self) -> bool {
+        !self.is_fix() && !self.is_partial()
+    }
+
     /// How the page and the menu bar show it while it waits.
     pub fn view(&self, waiting: Option<String>) -> QueuedView {
         QueuedView {
@@ -413,6 +427,7 @@ impl Request {
             tier: self.tier.clone(),
             trigger: self.trigger.as_str().to_string(),
             asked: self.asked.clone(),
+            job: self.job.clone().filter(|_| self.is_partial()),
             queued_at: self.queued_at,
             waiting,
         }
@@ -632,7 +647,7 @@ pub fn pending(
         };
         let queued = queue
             .iter()
-            .any(|q| !q.is_fix() && q.sha == sha && q.tier == tier);
+            .any(|q| q.is_whole() && q.sha == sha && q.tier == tier);
         if queued || built.contains(sha, &tier) || out.iter().any(|p| p.sha == sha) {
             continue;
         }
@@ -1940,14 +1955,18 @@ not a ref line
             find(&built, &[]),
             [row("old", 2), row("main", 4), row("new", 6)]
         );
-        // Queued or running at that tier is not pending; at another, or a
-        // fix's round, it is.
+        // Queued or running at that tier is not pending; at another, or only a
+        // fix's round or one job of it, it is.
         let queue = [
             request(1, Trigger::Push, "main", C, "quick"),
             request(2, Trigger::Manual, "new", B, "nightly"),
             Request {
                 fix: Some("aaaaaaa".into()),
                 ..request(3, Trigger::Fix, "old", A, "quick")
+            },
+            Request {
+                job: Some("rust".into()),
+                ..request(4, Trigger::Manual, "new", B, "quick")
             },
         ];
         assert_eq!(find(&built, &queue), [row("old", 2), row("new", 6)]);
