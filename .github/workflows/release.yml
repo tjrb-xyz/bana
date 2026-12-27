@@ -187,7 +187,10 @@ jobs:
       - name: install.sh --from dist, bana version, bana daemon status, --uninstall
         run: |
           set -euo pipefail
-          PATH=$(printf '%s\n' "$PATH" | tr ':' '\n' | grep -v '/\.cargo/bin$' | paste -sd: -)
+          # Wherever the image has it: ~/.cargo/bin, or Homebrew's rustup on a Mac.
+          clean=''
+          while IFS= read -r d; do [ -x "$d/cargo" ] || clean=$clean:$d; done < <(tr ':' '\n' <<<"$PATH")
+          PATH=${clean#:}
           if command -v cargo; then echo "::error::cargo is still on the PATH"; exit 1; fi
           export BANA_HOME=$RUNNER_TEMP/h
           p=$RUNNER_TEMP/p b=$RUNNER_TEMP/b
