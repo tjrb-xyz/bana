@@ -111,6 +111,23 @@ check "version: bump, in bin/bana" has "$r/bin/bana" "BANA_VERSION=9.9.9"
 check "version: bump, in Cargo.lock's bana-manager" same "$(grep -A1 '^name = "bana-manager"$' "$r/manager/Cargo.lock" | tail -1)" 'version = "9.9.9"'
 check "version: bump keeps bin/bana a program" test -x "$r/bin/bana"
 check "version: bump leaves the rest" same "$(diff "$bana" "$r/bin/bana" | grep -c '^[<>]')" 2
+# What a merge into main is released as (release.sh next): by the tags, and what changed since.
+next() { bash "$r/.github/release.sh" next 2>"$T/out"; }
+nextc() { git -C "$r" add -A && git -C "$r" -c user.name=t -c user.email=t@t commit -qm "$1"; }
+mkdir -p "$r/lib" "$r/manager/src" && echo a >"$r/lib/a.sh" && git -C "$r" init -q -b main && nextc one
+check "next: no release yet: the version as it is" same "$(next)" 9.9.9
+git -C "$r" tag v9.9.9 && git -C "$r" tag v9.9.10-rc.1 && git -C "$r" tag v9.10.0-rc.1
+echo doc >"$r/README.md" && nextc docs
+check "next: nothing bana runs changed: none" same "$(next)" ""
+check "next: and says so" has "$T/out" "What bana runs is as in v9.9.9: nothing to release"
+echo b >"$r/lib/a.sh" && nextc lib
+check "next: a change is the next patch" same "$(next)" 9.9.10
+git -C "$r" tag v9.9.10 && echo b >"$r/manager/src/b.rs" && nextc src
+check "next: after 9.9.10, by number" same "$(next)" 9.9.11
+bash "$r/.github/release.sh" bump 9.10.0 >/dev/null && nextc bump
+check "next: a version above every release is that" same "$(next)" 9.10.0
+bash "$r/.github/release.sh" bump 9.11.0-rc.1 >/dev/null && nextc rc
+check "next: a prerelease is tagged by hand" same "$(next)" ""
 # How bana came, as bana settings says: a dev checkout, the old install.sh's ~/.bana/src, a
 # submodule, a copy inside a project, a release.
 k=$T/w/k
@@ -2200,10 +2217,12 @@ rm -rf "$T/dist9"
   bash "$c/.github/release.sh" dist "$T/dist9" 9.9.9) >"$T/out" 2>&1 || { cat "$T/out"; false; }
 check "package: a copy of bana, outside git, with GITHUB_SHA" test -f "$T/dist9/install.sh" -a -f "$T/dist9/bana-v9.9.9-linux-x64.tar.gz"
 
-# ---- workflows: release.yml publishes only from a tag; test.yml, called, runs no self-test ------
+# ---- workflows: release.yml publishes only from main or a tag; test.yml, called, no self-test ----
 gh_dir=$here/../.github/workflows
-check "workflows: publish only from a v tag's push" grep -qxF \
-  "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" "$gh_dir/release.yml"
+check "workflows: publish only from main or a v tag, never by hand" grep -qxF \
+  "    if: github.event_name != 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))" "$gh_dir/release.yml"
+check "workflows: and only what passed the tests and installs" grep -qxF \
+  "    needs: [check, tests, dist, verify]" "$gh_dir/release.yml"
 check "workflows: Run workflow takes a version, nothing else" same \
   "$(awk '/^  workflow_dispatch:/ { d = 1; next } d && !/^    / { exit } d && /^      [a-z_]+:$/ { print }' "$gh_dir/release.yml")" \
   "      version:"
@@ -2319,6 +2338,17 @@ up() { (cd "$HOME" && "$b/bana" upgrade "$@") >"$T/out" 2>&1; } # ARGS
 (cd "$HOME" && sh "$FAKE_RELEASES/download/v8.0.0/install.sh" --from "$FAKE_RELEASES/download/v8.0.0" --yes &&
   "$b/bana" daemon install --no-open) >"$T/out" 2>&1 || { cat "$T/out"; false; }
 echo v8.0.0 >"$FAKE_RELEASES/latest"
+check "upgrade: the daemon's settings have the release's command" has "$m/settings" "command = $b/bana"
+up --auto && st=0 || st=$?
+check "upgrade: --auto: it updates itself" same "$st $(cat "$T/out")" \
+  "0 bana updates itself between two builds, minutes after a release is out; bana upgrade --auto off stops that"
+up --auto off && st=0 || st=$?
+check "upgrade: --auto off" bash -c "test $st = 0 && test -e '$HOME/.bana/.no-auto-upgrade' && grep -qF 'bana does not update itself' '$T/out'"
+touch "$HOME/.bana/.no-upgrade-check"
+up --auto on && st=0 || st=$?
+check "upgrade: --auto on: it asks for releases again too" bash -c "test $st = 0 && ! ls -A '$HOME/.bana' | grep -q '^.no-'"
+up --auto maybe && st=0 || st=$?
+check "upgrade: --auto takes on or off" bash -c "test $st = 2 && grep -qF 'bana upgrade --auto [on|off]' '$T/out'"
 up --check && st=0 || st=$?
 check "upgrade: --check, the newest here: exit 0" same "$st $(cat "$T/out")" "0 bana 8.0.0 (release); newest v8.0.0"
 cp "$p/receipt" "$T/receipt"
@@ -2367,6 +2397,7 @@ printf '[\n{"prefix":"wid","running":{"id":7,"ref":"main"}}\n]\n' >"$FAKE_STATE/
 up --now && st=0 || st=$?
 rm -f "$FAKE_STATE/projects.json"
 check "upgrade: to 8.0.1" same "$st" 0
+check "upgrade: the settings name the command linked after it" has "$m/settings" "command = $b/bana"
 check "upgrade: --now does not wait for the build" lacks "$T/out" "runs: restarting"
 check "upgrade: the daemon moved first" has "$T/out" "The daemon runs bana 8.0.1 (was 8.0.0)."
 check "upgrade: current is 8.0.1" same "$(readlink "$p/current")" v8.0.1
@@ -2384,6 +2415,7 @@ fi
 up v8.0.0 --yes && st=0 || st=$?
 check "upgrade: v8.0.0 --yes" same "$st" 0
 check "upgrade: the daemon went first" has "$T/out" "The daemon runs bana 8.0.0 (was 8.0.1)."
+check "upgrade: and leaves 8.0.1 alone by itself" bash -c "grep -qx v8.0.1 '$HOME/.bana/.went-back-from' && grep -qF 'does not install v8.0.1 again by itself' '$T/out'"
 check "upgrade: current is 8.0.0 again, the daemon's too" bash -c "test \"\$(readlink '$p/current')\" = v8.0.0 && cmp -s '$p/v8.0.0/bin/bana' '$m/bin/bana'"
 rm "$FAKE_RELEASES/latest"
 up && st=0 || st=$?
@@ -2509,6 +2541,15 @@ FAKE_LATEST=v9.9.9 bash "$bana" list >"$T/out" 2>&1 || true
 check "notice: bana list's last line" same "$(tail -1 "$T/out")" "bana v9.9.9 is out: bana upgrade"
 FAKE_LATEST=v9.9.9 bash "$bana" daemon status >"$T/out" 2>&1 || true
 check "notice: bana daemon status's last line" same "$(tail -1 "$T/out")" "bana v9.9.9 is out: bana upgrade"
+check "notice: a checkout's daemon does not update itself" has "$T/out" "bana does not update itself: bana upgrade --auto says why"
+check "notice: a checkout's settings have no command" lacks "$HOME/.bana/daemon.d/settings" "command ="
+bash "$bana" upgrade --auto >"$T/out" 2>&1 || true
+check "notice: and --auto says why" has "$T/out" "bana updates itself when it is a release's, and this one is not"
+h='{"ok":true,"daemon":true,"global":true,"version":"8.0.1","pid":2,"upgraded":{"at":5,"from":"8.0.0","to":"v8.0.1"},"upgrades_itself":true,"latest":"v9.9.9","latest_note":"it installs itself now"}'
+FAKE_HEALTH=$h bash "$bana" daemon status >"$T/out" 2>&1 || true
+check "notice: what bana does about it" same "$(tail -1 "$T/out")" "bana v9.9.9 is out: it installs itself now"
+check "notice: and that it updated itself" has "$T/out" \
+  "bana updates itself between two builds (last from 8.0.0 to 8.0.1); bana upgrade --auto off stops that"
 bash "$bana" list >"$T/out" 2>&1 || true
 check "notice: none when none is out" lacks "$T/out" "is out"
 check "notice: bana version, with the daemon on another" same "$(FAKE_VERSION=0.0.1 bash "$bana" version | tail -1)" \

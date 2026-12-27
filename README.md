@@ -35,7 +35,7 @@ bana ci                          # once by hand: the workflow works under act
 git push                         # builds on this Mac
 ```
 
-Install checks the machine and starts the one daemon; `bana upgrade` takes a newer bana, the daemon first. `bana add` checks the
+Install checks the machine and starts the one daemon; it updates itself when bana has a new release, between two builds (`bana upgrade --auto off` stops that). `bana add` checks the
 project and warns about what in the workflow would go wrong under the daemon
 ([below](#what-the-workflow-needs)), then adds it: the daemon builds it in its own clone,
 `~/.bana/<prefix>/src`, never in your checkout, and starts from the branches as they are: the next push builds.
@@ -464,7 +464,8 @@ git -C tools/bana checkout <commit or tag>
 ```
 
 Or install it per machine: a release in `~/.local/share/bana`, `bana` on your PATH in `~/.local/bin`, and
-`bana upgrade` to update (it checks the release's install.sh against its SHA256SUMS, and moves the daemon first):
+`bana upgrade` to update (it checks the release's install.sh against its SHA256SUMS, and moves the daemon first).
+With the daemon (`bana daemon install`), it updates itself:
 
 ```sh
 curl -fsSL https://github.com/tjrb-xyz/bana/releases/latest/download/install.sh | sh
@@ -684,6 +685,7 @@ bana manager         # the page, at http://127.0.0.1:8470/#token=… (the daemon
 bana settings        # the settings in effect
 bana version         # this bana (a release's, or a checkout's commit), and the daemon's if other
 bana upgrade [vX.Y.Z] [--check] [--now] [--yes]   # the newest release, the daemon first (a downgrade asks)
+bana upgrade --auto [on|off]   # whether the daemon does that by itself (it does, between two builds)
 ```
 
 Run them from the project's checkout: that is where bana finds bana.conf. `bana daemon`, `bana list`, and
@@ -755,16 +757,24 @@ macOS (stock bash 3.2), plus shellcheck and the manager's tests. `.github/workfl
 the junction, the user PATH, Unblock-File, the hook under a Restricted policy), only when the installer changes.
 `BANA_E2E=1 tests/e2e-daemon.sh` runs the daemon with real act: a push uploads an archive per CPU, and the
 green build's installer installs one under a scratch home; then a second project is added while it runs, paused,
-resumed, and outlives the removal of the first.
+resumed, and outlives the removal of the first. `BANA_E2E=1 tests/self-upgrade.sh` packs releases of this checkout
+and has a release's daemon update itself under launchd or systemd, to one that works and one that does not start.
 
 ## Releasing bana
 
-1. `.github/release.sh bump X.Y.Z` sets the version in bin/bana and the manager; a pull request, merged.
-2. *Actions → release → Run workflow* with `X.Y.Z`: a dry run. It runs the tests, builds bana-manager for
-   linux-x64, linux-arm64, macos-arm64 and macos-x64, packs them, installs the release on Linux and a Mac, and
-   leaves the files as the artifact `bana-vX.Y.Z-dist`. It never publishes.
-3. `git tag vX.Y.Z && git push origin vX.Y.Z` (a commit on main) runs the same and publishes, through the
-   `release` environment (*Settings → Environments* can require a reviewer). A `-` makes a prerelease.
-4. A bad release: `gh release delete vX.Y.Z`, and people go back with `bana upgrade vPREV`.
+A merge into `main` is a release, and every bana that updates itself runs it minutes later. When what bana runs
+changed (`bin/`, `lib/`, the manager), `.github/workflows/release.yml` runs the tests on Linux and a Mac, builds
+bana-manager for linux-x64, linux-arm64, macos-arm64 and macos-x64, packs them, installs the release on both, and
+publishes it through the `release` environment (*Settings → Environments* can require a reviewer). If anything
+fails, nothing is published, and it tries again every six hours, or with the next merge.
+
+- The version is the newest release's with the last number one up (`.github/release.sh next` says it). For a bigger
+  step, `.github/release.sh bump X.Y.Z` in the pull request: that is the version then.
+- *Actions → release → Run workflow* is a dry run of a branch: the same, up to the files as the artifact
+  `bana-vX.Y.Z-dist`. It never publishes.
+- A prerelease: bump to `X.Y.Z-rc.1`, merge, then `git tag vX.Y.Z-rc.1 && git push origin vX.Y.Z-rc.1`. No bana
+  updates itself to one.
+- A bad release: revert the pull request, and the next release undoes it. A daemon that does not start with it is
+  back on the one before already; `bana upgrade vPREV` goes back by hand.
 
 License: GPL-3.0-only.

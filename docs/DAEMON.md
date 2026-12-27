@@ -29,7 +29,8 @@ whether gh can publish releases. Then it takes the release's `bana-manager` (or 
 writes the machine's settings there, and starts the daemon: the LaunchAgent `xyz.tjrb.bana` on a Mac, the user
 unit `bana.service` on Linux. It lists the projects it serves (none, the first time).
 
-`bana upgrade` takes a newer bana: the new release's install.sh runs install from the new files before it
+bana updates itself between two builds, minutes after a release is out ([Upgrades](#upgrades)). `bana upgrade`
+does it by hand: the new release's install.sh runs install from the new files before it
 switches bana over. Run install again for another port. If a build is running, install waits for it to end;
 with `--now` it restarts at once and the build runs again. The push hooks read the port when they run, so a new
 port needs nothing else. If the new daemon does not come up, the one before runs again ([Upgrades](#upgrades)).
@@ -520,11 +521,28 @@ runs the steps above from the new files first: if the new daemon does not come u
 stays as it was. With `--now`, the daemon restarts at once. `bana upgrade vX.Y.Z` takes that release; an older
 one is a downgrade, which asks (`--yes`). The installer keeps the release before, so going back is quick.
 
-**The release check.** Two minutes after it starts, then once a day (by the clock, so a Mac's sleep counts; a
-failure asks again an hour later), the daemon asks `https://github.com/tjrb-xyz/bana/releases/latest` where it
-redirects (curl, with the settings' `path`); no API, no token. When that release is newer than the daemon's bana, the health says `"latest"`, and the page, the menu
-bar (*bana vX.Y.Z is out…*), `bana list`, `bana daemon status` and the fix tools' status say so. Nothing is
-installed by itself. To turn it off: `touch ~/.bana/.no-upgrade-check`.
+**bana updates itself.** The daemon of a release (`bana daemon install` from one, not from a git checkout) asks
+`https://github.com/tjrb-xyz/bana/releases/latest` where it redirects, a minute after it starts and then every
+five (curl, with the settings' `path`); no API, no token. When that release is newer than it is:
+
+1. The build that runs ends (and a release being published). The queue waits on disk, and says so.
+2. The daemon starts `bana upgrade vX.Y.Z`, the same as by hand, outside itself, as that restarts it: in a session
+   of its own, and under systemd in a unit of its own.
+3. The new daemon goes on with the queue. The page says for a day that bana updated itself, and `bana daemon
+   status` from which version.
+
+If the new daemon does not come up, the steps above put the one before back, and it does not try that release
+again: it waits for the next one. Any other failure (no network, say) is tried again within the hour. The page,
+`bana list` and `bana daemon status` say what it does about a newer release, or why it could not install it;
+`~/.bana/upgrade.log` is what the last try printed. After `bana upgrade vOLDER` the daemon leaves the release you
+went back from alone, and takes the next.
+
+`bana upgrade --auto off` stops it (the page, the menu bar and `bana list` still say that a newer bana is out),
+`--auto on` starts it again, and `--auto` says which. `touch ~/.bana/.no-upgrade-check` stops the asking too.
+
+So what is merged into bana's `main` runs on this machine, as you, some minutes later: its releases are made from
+there, once its tests pass (*Releasing bana* in the [README](../README.md#releasing-bana)). `SHA256SUMS` guards
+the download, not what was merged.
 
 ## What the workflow needs
 
@@ -630,7 +648,10 @@ Logs stay on the machine.
 | `~/.bana/daemon.d/` | the machine's: the snapshot (`bana-manager`, `bin/bana`, `lib/`), `settings`, and `daemon.lock` (one daemon a machine) |
 | `~/.bana/daemon.d.new`, `.prev`, `.bad` | an install's: the snapshot it stages, the one before, and one that did not come up ([Upgrades](#upgrades)) |
 | `~/.bana/.upgrade-from` | where `bana` pointed into `~/.bana/src` before a release took its place |
-| `~/.bana/.no-upgrade-check` | there: the daemon does not ask for a newer bana ([Upgrades](#upgrades)) |
+| `~/.bana/.no-auto-upgrade` | there: the daemon does not update itself (`bana upgrade --auto off`) |
+| `~/.bana/.no-upgrade-check` | there: it does not ask for a newer bana either ([Upgrades](#upgrades)) |
+| `~/.bana/.went-back-from` | the release you went back from, which the daemon does not install again |
+| `~/.bana/upgrade.json`, `upgrade.log` | the last time the daemon updated itself, or tried: from which version, and what it printed |
 | `~/.bana/<prefix>/daemon/settings` | the project's settings, from bana.conf: while it is there, the project is added |
 | `~/.bana/<prefix>/daemon/paused` | there while the project is paused |
 | `~/.bana/<prefix>/src/` | the daemon's clone |

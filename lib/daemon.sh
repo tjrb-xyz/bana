@@ -47,7 +47,7 @@ d_unit=bana.service
 d_unit_dir=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
 d_unit_file=$d_unit_dir/$d_unit
 # The keys only daemon.d/settings has (manager/src/daemon.rs's MACHINE_KEYS, but path).
-d_machine_keys=" port host login tray home git gh docker caffeinate bash script bana_commit retry recheck ladder ladder_short grace publish_timeout "
+d_machine_keys=" port host login tray home git gh docker caffeinate bash script bana_commit command retry recheck ladder ladder_short grace publish_timeout "
 # The project's keys only bana split writes (bana add keeps them).
 d_split_keys="release.repo split.repo split.ci split.logs split.workflow split.key"
 # Seconds between asks while install waits for the daemon to answer (60 asks), and a
@@ -109,7 +109,22 @@ d_health_version() { sed -n 's/.*"version": *"\([^"]*\)".*/\1/p' <<<"$1"; } # HE
 d_health_pid() { sed -n 's/.*"pid": *\([0-9][0-9]*\).*/\1/p' <<<"$1"; }        # HEALTH
 d_health_latest() { sed -n 's/.*"latest": *"\(v[0-9A-Za-z.-]*\)".*/\1/p' <<<"$1"; } # HEALTH
 # A newer bana is out (the daemon checks once a day): a line that says so.
-d_latest_line() { local l; l=$(d_health_latest "$1"); [[ -z $l ]] || echo "bana $l is out: bana upgrade"; } # HEALTH
+d_health_note() { sed -n 's/.*"latest_note": *"\([^"]*\)".*/\1/p' <<<"$1"; } # HEALTH: what bana does about it
+d_latest_line() { # HEALTH
+  local l n
+  l=$(d_health_latest "$1") n=$(d_health_note "$1")
+  [[ -z $l ]] || echo "bana $l is out: ${n:-bana upgrade}"
+}
+# Whether bana updates itself, and that it did.
+d_upgrades_line() { # HEALTH
+  local from
+  from=$(sed -n 's/.*"upgraded": *{[^}]*"from": *"\([^"]*\)".*/\1/p' <<<"$1")
+  if grep -Eq '"upgrades_itself": *true' <<<"$1"; then
+    echo "bana updates itself between two builds${from:+ (last from $from to $(d_health_version "$1"))}; bana upgrade --auto off stops that"
+  else
+    echo "bana does not update itself: bana upgrade --auto says why"
+  fi
+}
 d_up() { local h; h=$(d_health "$(d_port)") && d_is_ours "$h"; }
 # The daemon reads the projects' files again, and says how each stands: one JSON line a
 # project. A project that starts again waits for its build's checkout first.
@@ -375,7 +390,13 @@ d_write_keys() { # FILE
 # daemon.d/settings, in DIR: the machine's keys (another is an error there). A release
 # writes only keys its own bana-manager reads.
 d_write_machine() { # DIR PORT TRAY GH
-  local k prog login b
+  local k prog login b c=${BANA_COMMAND:-}
+  # A release's own command, which the daemon updates itself with (install.sh's hook names
+  # the one it links next). None for a checkout's daemon: git updates that.
+  if [[ -z $c && $(bana_kind) == release ]]; then
+    c=$(sed -n 's/^bin=//p' "$bana_root/../receipt" | head -1)
+    c=${c:+$c/bana}
+  fi
   login=$(gh api user --jq .login 2>/dev/null || true)
   # The bana commit the snapshot is of (a fix's brief names it): a checkout's or a
   # release's; none for a copy inside another repository.
@@ -397,6 +418,7 @@ d_write_machine() { # DIR PORT TRAY GH
     done
     echo "script = $d_dir/bin/bana"
     [[ -z $b ]] || echo "bana_commit = $b"
+    [[ -z $c ]] || echo "command = $c"
   } | d_write "$1/settings"
 }
 
@@ -939,7 +961,8 @@ daemon_run() {
     d_stage "$(d_port)" "$([[ $os == Darwin ]] && echo yes || echo no)"
     d_swap
   fi
-  exec "$d_dir/bana-manager" daemon --home "$base_home" --no-tray
+  # No service to restart: this one does not update itself.
+  BANA_AUTO_UPGRADE=off exec "$d_dir/bana-manager" daemon --home "$base_home" --no-tray
 }
 
 # What PROJECT's daemon does, a line each (its /local).
@@ -1008,6 +1031,7 @@ daemon_status() {
   while IFS= read -r p; do
     [[ -z $p ]] || d_status_project "$port" "$p"
   done < <(d_curl "$port" /ci/v1/projects 2>/dev/null | grep -E '"error": *null' | sed -n 's/.*"prefix": *"\([a-z0-9-]*\)".*/\1/p')
+  d_upgrades_line "$h"
   d_latest_line "$h"
 }
 

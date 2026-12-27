@@ -540,24 +540,33 @@ type R = State<Arc<Registry>>;
 
 /// Open: `bana` looks for it, and a daemon starting asks it.
 /// Its version and pid tell `bana daemon install` that the new daemon runs.
-/// "latest": a newer bana's tag, when one is out.
+/// [`versions`] adds what it knows of a newer bana.
 async fn daemon_health(State(r): R) -> Json<Value> {
     let m = r.machine();
     let mut h = json!({"ok": true, "service": "ci", "api": 1, "daemon": true, "global": true,
         "version": env!("CARGO_PKG_VERSION"), "pid": std::process::id(),
-        "port": m.port, "machine": m.machine, "projects": r.prefixes()});
-    latest(&r, &mut h);
+        "port": m.port, "machine": m.machine, "projects": r.prefixes(),
+        "upgrades_itself": r.upgrades_itself()});
+    versions(&r, &mut h);
     Json(h)
 }
 
-/// A newer bana's tag, and its release page, when one is out.
-fn latest(r: &Registry, v: &mut Value) {
+/// "upgraded": when bana made itself this version, and from which. "latest": a
+/// newer bana's tag, its release page, and what bana does about it, when one
+/// is out.
+fn versions(r: &Registry, v: &mut Value) {
+    if let Some(a) = upgrade::upgraded(&r.machine().home, env!("CARGO_PKG_VERSION")) {
+        v["upgraded"] = json!({"to": a.tag, "from": a.from, "at": a.at});
+    }
     if let Some(l) = r.latest() {
         let env = std::env::var("BANA_RELEASES").ok();
         let releases =
             upgrade::releases(env.as_deref()).unwrap_or_else(|| upgrade::RELEASES.into());
         v["latest_url"] = json!(format!("{releases}/tag/{l}"));
         v["latest"] = json!(l);
+        if let Some(note) = r.latest_note() {
+            v["latest_note"] = json!(note);
+        }
     }
 }
 
@@ -635,7 +644,7 @@ async fn project_local(
         return forward(State(r), req).await;
     };
     let mut v = local_view(&d);
-    latest(&r, &mut v);
+    versions(&r, &mut v);
     Json(v).into_response()
 }
 
@@ -1970,8 +1979,18 @@ esac"#,
             h["latest_url"].as_str().unwrap().ends_with("/tag/v9.9.9"),
             "{h}"
         );
+        assert!(h.get("latest_note").is_none(), "{h}");
+        assert_eq!(h["upgrades_itself"], false, "no release's daemon: {h}");
         let (code, l) = call(&app, "GET", "/ci/v1/p/p/local", None, true).await;
         assert_eq!((code, &l["latest"]), (200, &json!("v9.9.9")), "{l}");
+        assert!(l.get("upgraded").is_none(), "{l}");
+        let v = env!("CARGO_PKG_VERSION");
+        let did = format!(r#"{{"tag":"v{v}","from":"0.0.1","at":5}}"#);
+        std::fs::create_dir_all(&r.machine().home).unwrap();
+        std::fs::write(r.machine().home.join("upgrade.json"), did).unwrap();
+        let (_, h) = call(&app, "GET", "/ci/v1/health", None, false).await;
+        let want = json!({"to": format!("v{v}"), "from": "0.0.1", "at": 5});
+        assert_eq!(h["upgraded"], want, "{h}");
         assert!(l["tiers"].is_array(), "the summary still: {l}");
         r.found_latest(&Err("offline".into()));
         let (_, h) = call(&app, "GET", "/ci/v1/health", None, false).await;

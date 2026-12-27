@@ -72,7 +72,7 @@
 //! The settings are `key = value` lines; `#` starts a comment. A key not
 //! below is an error. A project runs with the machine's file,
 //! `~/.bana/daemon.d/settings` (`bana daemon install` writes it), then its
-//! own, whose machine keys (port to bana_commit, but path) are left out
+//! own, whose machine keys (port to command, but path) are left out
 //! ([`settings_text`]).
 //!
 //! The project's:
@@ -121,6 +121,8 @@
 //!   git gh docker caffeinate bash   the programs (default: found on path)
 //!   script            the bin/bana builds run (daemon.d/bin/bana)
 //!   bana_commit       the bana commit the snapshot is of, for a fix's brief
+//!   command           a release's `bana` command: the daemon updates itself
+//!                     with it (none for a checkout's daemon)
 //!   retry recheck grace publish_timeout   seconds (`500ms`: milliseconds):
 //!                     the first wait after a failed post (5), how often a held
 //!                     queue looks again (10), between SIGTERM and SIGKILL (5),
@@ -230,6 +232,7 @@ pub const MACHINE_KEYS: &[&str] = &[
     "bash",
     "script",
     "bana_commit",
+    "command",
     "retry",
     "recheck",
     "ladder",
@@ -515,6 +518,7 @@ impl Settings {
             home_set,
             recheck,
             path: _,
+            command: _,
         } = Machine::from(&kv, &env)?;
         let wait = |k: &str, d: u64| {
             get(k)
@@ -765,8 +769,11 @@ pub struct Machine {
     pub home_set: bool,
     /// How often a held queue looks again.
     pub recheck: Duration,
-    /// PATH for what the daemon runs itself (the release check's curl).
+    /// PATH for what the daemon runs itself (the release check's curl, an
+    /// upgrade).
     pub path: String,
+    /// The release's `bana` command, which upgrades it ([`crate::upgrade`]).
+    pub command: Option<PathBuf>,
 }
 
 impl Machine {
@@ -820,6 +827,7 @@ impl Machine {
                 .map(String::from)
                 .or_else(|| env.get("PATH").cloned())
                 .unwrap_or_else(|| "/usr/bin:/bin".into()),
+            command: get("command").filter(|c| !c.is_empty()).map(PathBuf::from),
         })
     }
 }
@@ -2431,6 +2439,13 @@ impl Daemon {
         let id = inner.running.as_ref()?.id;
         let r = inner.records.get(&id)?;
         Some((id, watch::short_ref(&r.request.git_ref).to_string()))
+    }
+
+    /// Whether a release's publish runs: bana is not restarted under it.
+    pub(crate) fn publishing(&self) -> bool {
+        let inner = self.0.lock();
+        let mut all = inner.releases.values();
+        all.any(|r| r.state == release::State::Publishing)
     }
 
     /// Whether `other` is this same daemon (not one started again).
@@ -6073,7 +6088,7 @@ fn free_port() -> Option<u16> {
         .ok()
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
