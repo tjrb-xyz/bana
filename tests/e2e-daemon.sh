@@ -768,6 +768,10 @@ s=$(date +%s)
 out=$(cd "$w" && bash "$bana" ci quick -j broken -- --pull=false 2>&1) && code=0 || code=$?
 echo "   bana ci: exit $code in $(($(date +%s) - s)) s"
 check "hand: bana ci failed" test "$code" -ne 0
+check "hand: the terminal has bana's view: broken failed at its step" has <(printf '%s\n' "$out") "✗ broken: test"
+check "hand: with the step's last lines" has <(printf '%s\n' "$out") "    test result: FAILED. 1 passed; 1 failed"
+check "hand: not act's own lines" test "$(printf '%s\n' "$out" | grep -c 'Run Main')" = 0
+check "hand: the count, and where act's output is" has <(printf '%s\n' "$out") "1 failed · act's output: $d/ci/last.log"
 check "hand: and points to bana fix" has <(printf '%s\n' "$out") "bana fix: hand this failure"
 check "hand: it kept its log" has "$d/ci/last.log" "tests::the_answer"
 check "hand: and what ran" has "$d/ci/last.env" "sha=$h"
@@ -1105,6 +1109,8 @@ check "pause: nothing posted for it" same "$(P=two posts "$t2")" ""
 m=$(P=two api /builds -X POST -H 'content-type: application/json' -d '{"ref":"main","tier":"nightly"}' | jq_ 'j["build"]')
 P=two until_ok 300 "two's Run now" ended "$m"
 check "pause: Run now builds while paused" same "$(P=two row_of "$m")" "manual $t2 success"
+# The runner names why it waits when it next looks, after the Run now's build ends.
+P=two until_ok 30 "the push waiting again, paused" gives "$t2|paused" head_of
 check "pause: the push still waits" same "$(P=two head_of)" "$t2|paused"
 pb=$(P=two ids_of "$t2" push)
 check "pause: never built" same "$(P=two row_of "$pb")" "push $t2 queued"
@@ -1134,6 +1140,120 @@ rm -f "$hold2"
 P=two until_ok 300 "two's build" finished "$t3"
 check "remove: two's build passed" same "$(P=two builds_of "$t3" | cut -d'|' -f2,3,4)" "success|push|1"
 P=two clean remove
+
+# ---- 9b. a job that needs systemd, in a systemd container ------------------------------------
+# A third project, sdp: plan; sd (it needs plan) on sdp-systemd, as a user with systemd, then
+# ci/step.sh: pass, sleep (600 s), or until (until the time ci/until says); an always() step;
+# after (it needs sd), which is not run here. The Linux act for the containers is the one this
+# test runs, put where bana ci keeps the pinned one (the daemon's builds get no BANA_SYSTEMD_ACT).
+if [[ $docker_mode == 1 ]]; then
+  say "9b. a job that needs systemd: its container, a cancel, kill -9 of the daemon"
+  P=sdp
+  d3=$HOME/.bana/sdp
+  w3=$T/sdp
+  case $(uname -m) in arm64 | aarch64) la=arm64 ;; *) la=x86_64 ;; esac
+  mkdir -p "$HOME/.bana/act-linux/0.2.89-$la"
+  cp "$act" "$HOME/.bana/act-linux/0.2.89-$la/act"
+  git init -q --bare "$T/sdp.git"
+  printf '[url "file://%s/sdp.git"]\n  insteadOf = https://github.com/acme/sdp.git\n' "$T" >>"$HOME/.gitconfig"
+  mkdir -p "$w3/.github/workflows" "$w3/ci"
+  git -C "$w3" init -q
+  git -C "$w3" remote add origin "https://github.com/acme/sdp.git"
+  printf '%s\n' "repo = acme/sdp" "prefix = sdp" "tiers = quick nightly" "daemon.poll = 3600" "daemon.token = none" \
+    "act.image = $image" >"$w3/.github/bana.conf"
+  # shellcheck disable=SC2016 # the workflow's and its step's
+  printf '%s\n' 'name: ci' 'on:' '  workflow_dispatch:' '    inputs:' '      tier:' '        default: quick' 'jobs:' \
+    '  plan:' '    runs-on: [self-hosted, sdp-linux]' '    steps:' '      - run: echo plan' \
+    '  sd:' '    needs: plan' '    runs-on: [self-hosted, sdp-systemd]' '    steps:' '      - uses: actions/checkout@v4' \
+    '      - name: systemd, as a user' '        run: |' '          sudo loginctl enable-linger "$USER"' \
+    '          echo "user manager $(systemctl --user is-system-running)"' '          sh ci/step.sh' \
+    '      - if: always()' '        run: echo "sd always ran"' \
+    '  after:' '    needs: sd' '    runs-on: [self-hosted, sdp-linux]' '    steps:' '      - run: echo after' \
+    >"$w3/.github/workflows/ci.yml"
+  # shellcheck disable=SC2016 # the step's
+  printf '%s\n' 'case $(cat ci/mode) in' 'sleep) echo sleeping; sleep 600 ;;' \
+    'until) echo waiting; while [ "$(date +%s)" -lt "$(cat ci/until)" ]; do sleep 1; done ;;' 'esac' \
+    'echo "sd: done ($(cat ci/mode))"' >"$w3/ci/step.sh"
+  echo pass >"$w3/ci/mode"
+  echo 0 >"$w3/ci/until"
+  git -C "$w3" add -A
+  git -C "$w3" commit -q -m "the systemd project"
+  git -C "$w3" push -q origin HEAD:main
+  git -C "$T/sdp.git" symbolic-ref HEAD refs/heads/main
+  push3() { # MODE MESSAGE: commits and pushes, then pokes; prints the sha
+    echo "$1" >"$w3/ci/mode"
+    echo "$2" >"$w3/ci/push"
+    git -C "$w3" add -A
+    git -C "$w3" commit -q -m "$2"
+    git -C "$w3" push -q origin HEAD:main
+    (cd "$w3" && bash "$bana" daemon poke >/dev/null)
+    git -C "$w3" rev-parse HEAD
+  }
+  sd_log() { cat "$d3/builds/$1/act.jsonl"; } # ID
+  says() { [[ -n $(builds_of "$1") ]] && grep -q "$2" "$d3/builds/$(builds_of "$1" | tail -n 1 | cut -d'|' -f1)/act.jsonl"; } # SHA TEXT
+  out=$(cd "$w3" && bash "$bana" add </dev/null 2>&1) && code=0 || code=$?
+  [[ $code == 0 ]] || echo "$out" >&2
+  check "systemd: bana add" same "$code" 0
+  until_ok 60 "sdp's first fetch" bash -c "grep -q '\"first_start_done\": true' '$d3/state.json'"
+
+  # A push: sd in its container, after not run here, and why.
+  g=$(push3 pass "passes, in a systemd container")
+  until_ok 600 "sdp's build" finished "$g"
+  until_ok 60 "the daemon idle" idle
+  id=$(builds_of "$g" | tail -n 1 | cut -d'|' -f1)
+  check "systemd: the build passed" same "$(state_of "$g")" success
+  check "systemd: bana/sd success" same "$(last "$g" bana/sd | cut -d'|' -f1)" success
+  check "systemd: its contexts: none for after" same "$(contexts "$g")" "bana bana/plan bana/sd "
+  check "systemd: bana says after is not run here, and why" bash -c \
+    "[[ \"\$1\" == 'success|'*'not run here: after (needs sd, a systemd job)' ]]" _ "$(last "$g" bana)"
+  check "systemd: systemd ran for its user, in the container" has <(sd_log "$id") '"msg":"user manager running\n"'
+  check "systemd: plan's end once (its run again inside is in systemd.log)" same \
+    "$(sd_log "$id" | grep -c '"jobID":"plan","jobResult":"success"') $(grep -c '"jobID":"plan","jobResult":"success"' "$d3/builds/$id/systemd.log")" "1 1"
+  clean "systemd: pass"
+  check "systemd: pass: no systemd container" same "$(docker ps -aq --filter name=bana-systemd-sdp)" ""
+
+  # A cancel while sd sleeps in its container: its always() step runs, and the container goes.
+  e=$(push3 sleep "sleeps, in a systemd container")
+  until_ok 300 "sd sleeping" says "$e" '"msg":"sleeping\\n"'
+  id=$(builds_of "$e" | tail -n 1 | cut -d'|' -f1)
+  check "systemd cancel: its container carries the daemon's label" test -n "$(containers)"
+  s=$(date +%s)
+  api "/builds/$id/cancel" -X POST >/dev/null
+  until_ok 200 "build $id ended" finished "$e"
+  until_ok 60 "the daemon idle" idle
+  took=$(($(date +%s) - s))
+  check "systemd cancel: the build ended as error, cancelled" same "$(builds_of "$e" | tail -n 1 | cut -d'|' -f2,5)" "error|cancelled from the page"
+  check "systemd cancel: within the ladder's first rung (60 s)" test "$took" -lt 60
+  check "systemd cancel: its always() step ran, in the container" has <(sd_log "$id") '"msg":"sd always ran\n"'
+  check "systemd cancel: no pending left on any context" same "$(for x in $(contexts "$e"); do last "$e" "$x" | cut -d'|' -f1; done | grep -c pending || true)" 0
+  clean "systemd cancel"
+
+  # kill -9 of the daemon while sd waits in its container; a restart sweeps it, and builds once.
+  echo $(($(date +%s) + 150)) >"$w3/ci/until"
+  f=$(push3 until "waits, in a systemd container, as the daemon is killed")
+  until_ok 300 "sd waiting" says "$f" '"msg":"waiting\\n"'
+  id=$(builds_of "$f" | tail -n 1 | cut -d'|' -f1)
+  ci_pid=$(jq_ 'j["pid"]' <"$d3/builds/$id/build.json")
+  kill -9 "$daemon_pid"
+  wait "$daemon_pid" 2>/dev/null || true
+  daemon_pid=''
+  check "systemd kill -9: bana ci runs on without the daemon" alive "$ci_pid"
+  check "systemd kill -9: its container too" test -n "$(containers)"
+  start_daemon
+  until_ok 120 "the retry" bash -c "grep -q 'build $id was interrupted; retried as build' '$T/daemon.log'"
+  check "systemd kill -9: the old bana ci was stopped at the restart" not alive "$ci_pid"
+  until_ok 600 "the retry finished" finished "$f"
+  until_ok 60 "the daemon idle" idle
+  check "systemd kill -9: the interrupted build, then its retry, which passed" same \
+    "$(builds_of "$f" | cut -d'|' -f2-)" "$(printf 'error|push|1|interrupted (bana restarted)\nsuccess|retry|2|')"
+  (cd "$w3" && bash "$bana" daemon poke >/dev/null)
+  sleep 3
+  until_ok 60 "the daemon idle" idle
+  check "systemd kill -9: retried exactly once" same "$(builds_of "$f" | wc -l | tr -d ' ')" 2
+  clean "systemd kill -9"
+  check "systemd kill -9: no systemd container" same "$(docker ps -aq --filter name=bana-systemd-sdp)" ""
+  P=two
+fi
 
 # ---- 10. bana split's public workflow, act as GitHub (BANA_E2E_SPLIT=1) -------------------------
 # bana.yml as bana split renders it, run by act with ubuntu-latest on this machine (a hosted
@@ -1178,8 +1298,19 @@ jobs:
   host:
     runs-on: sec-systemd
     steps:
-      - name: on the runner's machine
-        run: echo "PRIVATE-HOST"
+      - name: in a systemd container on the runner
+        run: |
+          sudo loginctl enable-linger "$USER"
+          echo "PRIVATE-HOST $(systemctl --user is-system-running)"
+      - name: the boundary, seen from inside
+        run: |
+          sudo ps -eo args >ps.txt
+          awk '/runner\.sh|Runner\.(Worker|Listener)|dockerd/ || (/act workflow_dispatch/ && $1 != "/bana/bin/act") { f = 1 } END { exit !f }' ps.txt &&
+            echo "BOUNDARY outer process seen" || echo "BOUNDARY no outer process"
+          sudo grep -l BANA_SOURCE_KEY /proc/[0-9]*/environ >/dev/null 2>&1 && echo "BOUNDARY a key in an environment" || echo "BOUNDARY no key in any environment"
+          [ -e /var/run/docker.sock ] || [ -e /run/docker.sock ] && echo "BOUNDARY a docker socket" || echo "BOUNDARY no docker socket"
+          sudo find / -path /proc -prune -o -path /sys -prune -o \( -name runner.sh -o -name known_hosts \) -path '*/bana/*' -print 2>/dev/null | grep -q . &&
+            echo "BOUNDARY the runner's files seen" || echo "BOUNDARY none of the runner's files"
 YML
     git add -A && git -c user.name=t -c user.email=t@t commit -q -m private
     git clone -q --bare . "$sp/private.git"
@@ -1202,7 +1333,8 @@ YML
   check "split: the public console has each step, by its id" has "$sp/console.txt" "test / step 0: failed"
   check "split: and the matrix job's" has "$sp/console.txt" "build / step v: ok"
   check "split: no step's name (a script, an output, a matrix value)" not grep -qE 'compile|cargo test|version' "$sp/console.txt"
-  check "split: <prefix>-systemd's job, not on the runner's machine" not grep -qE 'host / |host: ' "$sp/console.txt"
+  check "split: <prefix>-systemd's job, in a systemd container, by its id" has "$sp/console.txt" "| host / step 0: ok ("
+  check "split: and its end" grep -q '| host: ok' "$sp/console.txt"
   check "split: the job summary" has "$sp/console.txt" "steps: "
   check "split: no output, path or matrix value in public" not grep -qE 'PRIVATE|MATRIXVALUE|secret\.rs' "$sp/console.txt"
   check "split: act.image pinned by digest" grep -q "sec-linux=[^']*@sha256:[0-9a-f]\{64\}'" "$sp/pub/.github/workflows/bana.yml"
@@ -1213,8 +1345,14 @@ YML
   check "split: it opens here, act's whole output" has "$sp/open/out/act.jsonl" "PRIVATE-FAILURE assert_eq!(secret, 42)"
   check "split: and act's exit" same "$(cat "$sp/open/out/rc" 2>/dev/null)" 1
   check "split: and the upload, where the daemon collects it" test -n "$(find "$sp/open/art/7" -name '*.zip' 2>/dev/null)"
-  check "split: the systemd job skipped, its label named for the daemon" has "$sp/open/out/act.jsonl" '-P sec-systemd=...'
-  check "split: and never run" not grep -q 'PRIVATE-HOST' "$sp/open/out/act.jsonl"
+  check "split: the systemd job: bana's next line" has "$sp/open/out/act.jsonl" '"jobID":"host","matrix":{},"msg":"bana: next, in a systemd container"'
+  check "split: and its own run, in its container, with systemd for its user" has "$sp/open/out/act.jsonl" '"msg":"PRIVATE-HOST running\n"'
+  check "split: and its success, once" same "$(grep -c '"jobID":"host","jobResult":"success"' "$sp/open/out/act.jsonl")" 1
+  check "split: the boundary, seen from inside: no outer process, key, docker socket or runner's file" same \
+    "$(grep -o '"msg":"BOUNDARY [^"]*' "$sp/open/out/act.jsonl" | sed 's/^"msg":"BOUNDARY //; s/\\n$//' | tr '\n' '|')" \
+    "no outer process|no key in any environment|no docker socket|none of the runner's files|"
+  check "split: all its container's act said, sealed" test -s "$sp/open/out/systemd.log"
+  check "split: no systemd container left" same "$(docker ps -aq --filter name=bana-systemd-sec-7)" ""
 else
   echo "e2e-daemon: bana split's public workflow skipped (BANA_E2E_SPLIT=1 runs it)"
 fi

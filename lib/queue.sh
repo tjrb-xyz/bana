@@ -45,11 +45,12 @@ q_rows() { # HOW PROJECT < JSON
       if (s < 172800) return int(s / 3600) " h"
       return int(s / 86400) " days"
     }
-    function why(k,   a) {
-      a = v[k, "asked"]
-      if (a ~ /^#/) return "label on " a
-      if (a != "" && a != "null") return "added by " a
-      return v[k, "trigger"] == "queue" ? "added" : v[k, "trigger"]
+    function why(k,   a, j) {
+      a = v[k, "asked"]; j = v[k, "job"]
+      j = (j == "" || j == "null") ? "" : ", job " j
+      if (a ~ /^#/) return "label on " a j
+      if (a != "" && a != "null") return "added by " a j
+      return (v[k, "trigger"] == "queue" ? "added" : v[k, "trigger"]) j
     }
     function state(k,   w) {
       if (v[k, "state"] == "running") return "running"

@@ -39,10 +39,10 @@ jobs:
       - name: tests (macOS's /bin/bash 3.2 and awk)
         if: runner.os == 'macOS'
         run: BASH_UNDER_TEST=/bin/bash tests/run.sh
-      # HOME by name: Ubuntu 26.04's sudo (sudo-rs) ignores -E, and rustup finds its cargo there.
       - name: "tests (as root, so a Proxmox container's path too)"
         if: runner.os == 'Linux'
-        run: sudo env PATH="$PATH" HOME="$HOME" tests/run.sh
+        # rustup finds its toolchains under $HOME, which sudo makes /root: name the runner's.
+        run: sudo -E env PATH="$PATH" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" tests/run.sh
       - name: the compiled installer (dash and bash; install.ps1 on pwsh)
         if: runner.os == 'Linux'
         run: SH=dash tests/install.sh && SH=bash tests/install.sh && SH=dash tests/install-real.sh && tests/install-ps1.sh
@@ -65,12 +65,13 @@ jobs:
 
   # The daemon end to end: real act and Docker, pushes to a local origin, statuses
   # through the gh stand-in, a cancel from the API, kill -9 and a restart, the fix
-  # loop with the test as Claude Code (bana's MCP server over stdio), and a second
-  # project: one build at a time, bana pause and resume, bana remove.
+  # loop with the test as Claude Code (bana's MCP server over stdio), a second
+  # project: one build at a time, bana pause and resume, bana remove; and bana split's
+  # public workflow, run by act as GitHub, with a job in a systemd container.
   e2e:
     if: inputs.called || github.event_name != 'workflow_dispatch'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
       - name: act ${{ env.ACT_VERSION }}
@@ -80,8 +81,12 @@ jobs:
           echo "$ACT_SHA256_LINUX_X86_64  $RUNNER_TEMP/act.tar.gz" | sha256sum -c -
           tar -xzf "$RUNNER_TEMP/act.tar.gz" -C "$RUNNER_TEMP/act" act
           "$RUNNER_TEMP/act/act" --version
+      # Jobs that need systemd: lib/systemd.sh's unprivileged container on Docker 28, cgroup v2
+      # and AppArmor, as GitHub's runners have them (a bana split runner is one of these).
+      - name: tests/systemd.sh
+        run: BANA_SYSTEMD=1 BANA_SYSTEMD_PULL=1 BANA_SYSTEMD_ACT="$RUNNER_TEMP/act/act" tests/systemd.sh
       - name: tests/e2e-daemon.sh
-        run: BANA_E2E=1 BANA_E2E_ACT="$RUNNER_TEMP/act/act" tests/e2e-daemon.sh
+        run: BANA_E2E=1 BANA_E2E_SPLIT=1 BANA_E2E_ACT="$RUNNER_TEMP/act/act" tests/e2e-daemon.sh
       # systemd's user manager runs without a login once the user lingers.
       - name: tests/self-upgrade.sh, under systemd
         if: ${{ !cancelled() }}

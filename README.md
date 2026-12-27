@@ -72,10 +72,13 @@ click has a submenu for each project (*Cancel #N*, *Fix #N with Claude…*, *Pub
 builds*) and *Quit bana*, which stops local CI until the next login.
 
 **The page**, *Local CI*, has a project picker (with two or more projects), the queue, the running build with
-its jobs and live log, and the history. *Run now* builds a branch at any tier, which is how a nightly runs;
-*Add to queue* builds it after what waits.
-*Pause automatic builds* holds the pushes (the running build finishes, and Run now still builds); *Cancel* stops
-one; *Re-run* builds the same commit again.
+its jobs and live log, and the history. *Run now…* builds a branch at any tier, which is how a nightly runs, all
+of its jobs or one; *Add to queue* builds all of them after what waits. *Pause automatic builds* holds the
+pushes (the running build finishes, and Run now still builds); *Cancel* stops one; *Re-run…* builds the same
+commit again; *Run JOB…* runs one job, at its ref's current head. *Run now…*, *Re-run…* and *Run JOB…* ask
+first, saying what will run (and, for a split project, that it runs on the public repo's GitHub Actions). One
+job means that job and the jobs it needs (`bana ci -j`): it posts their statuses but not `bana`, moves no green,
+and leaves the commit's own build to come.
 
 **Which pushes run:** branches matching `daemon.branches` (all but `dependabot/*` and `renovate/*`), tags
 matching `daemon.tags` (none by default), and not a head commit with `[skip ci]` or another of GitHub's skip
@@ -156,6 +159,7 @@ brew install act                 # and OrbStack, for Docker
 bana ci                          # every job, with the first tier (quick)
 bana ci nightly                  # another tier
 bana ci -j rust                  # one job, and the jobs it needs
+bana ci -v                       # act's own output as it comes, not bana's view of it
 bana ci --x64                    # Linux containers as x86_64 (Rosetta, on Apple silicon)
 bana ci --list                   # the jobs
 bana ci -- --reuse               # anything after -- goes to act; --reuse keeps containers, and their builds
@@ -166,12 +170,15 @@ bana ci -- --reuse               # anything after -- goes to act; --reuse keeps 
 | `<prefix>-linux`, `ubuntu-latest`, `ubuntu-24.04`, `ubuntu-22.04` | a container from `act.image` (default `catthehacker/ubuntu:act-24.04`) |
 | `ubuntu-20.04` | a container from `catthehacker/ubuntu:act-20.04` |
 | `<prefix>-macos`, `macos-latest` | on a Mac, on the Mac itself (act's host mode, in a copy of your working tree); elsewhere skipped |
+| `<prefix>-systemd` | next, after the other jobs: each job in a container of `act.image` whose PID 1 is systemd, in act's host mode inside it, as a user with sudo (Docker 28 or later, not rootless: OrbStack or Docker Desktop on a Mac, Docker on Linux) |
 | `ubuntu-18.04`, and any other label | not run (act has no image for 18.04), unless an `act.platform.<label>` key gives it a place |
 
 A job takes the first of its labels that has a place, as act does. `act.platform.<label>` (lowercase) in
-bana.conf is `linux` (a container from `act.image`), `mac` (the Mac itself; elsewhere not run), `skip [reason]`
-(not run) or an image of its own; `bana add` asks and writes these. `self-hosted` and a label with `=` cannot
-be keys. After a run, bana names the jobs that had no place: *not run here: JOB (runs-on: ...): see bana add*.
+bana.conf is `linux` (a container from `act.image`), `mac` (the Mac itself; elsewhere not run), `systemd` (a
+systemd container, below), `skip [reason]` (not run) or an image of its own; `bana add` asks and writes these. `self-hosted` and a label with `=` cannot
+be keys. The run's view names each job that had no place as act skips it: *– JOB: not run here (no place here
+for LABEL: see bana add)*; with `-v`, bana names them after the run: *not run here: JOB (runs-on: ...): see bana
+add*.
 
 The run uses your working tree, uncommitted changes included, and the workflow's tier input (`tiers`,
 `tier_input` in bana.conf). Artifacts land in `~/.bana/act/artifacts/1/<name>/<name>.zip` (upload-artifact@v4:
@@ -183,6 +190,69 @@ act's output also goes to `~/.bana/<prefix>/ci/last.log`, and what ran to `last.
 tier, job, network, versions, exit status, and whether Ctrl-C stopped it), for `bana fix`, which a failed run
 points to. `ci.log = no` skips it. The workflow's `vars.*` come from `~/.bana/<prefix>/vars` (`KEY=value`
 lines) if you write one, as under the daemon.
+
+The terminal shows bana's view of the run, not act's output: a line as each job starts (`▶ rust`) and ends
+(`✓ rust`, or `✗ rust: cargo test --workspace` and that step's last 20 lines), a plan step's choice when it
+prints a JSON line such as `{"tier":"quick","rust":true,"web":false}` (`plan (quick): runs rust · skips web`),
+and why a job did not run: *not run here*, with its label's place (on Linux, `– macos: not run here
+(example-macos: on a Mac only)`), or *skipped*, when its `if:` was false or a job it needs did not pass (act
+prints nothing for those). A matrix's entries show as act names them (`✓ package-1`). bana's own lines and
+act's errors come through. Then a count and the log's path (`4 passed, 1 skipped, 1 not run here · act's
+output: ~/.bana/example/ci/last.log`). `-v` shows act's output as it comes instead, as does act's `-- --json`;
+the log has all of it either way. A dry run (`-n`) and `ci.log = no` show act's output too, and `-v` does
+nothing with `--remote`, whose lines come from GitHub.
+
+### Jobs that need systemd
+
+A job that runs `systemctl --user`, `loginctl` or a user service needs systemd, which act's containers lack.
+Give it `runs-on: [self-hosted, <prefix>-systemd]` (or `act.platform.<label> = systemd` for a label of your
+own; `act.platform.<prefix>-systemd = skip` opts out). bana ci runs act first, which skips those jobs, then
+each of them in a fresh container of `act.image` whose PID 1 is systemd, one after the other, and each entry of
+a matrix in one of its own (act's `--matrix` picks it; on GitHub each job has a machine of its own), unless a
+job it needs has a matrix with one of those keys, which `--matrix` would cut down too: then all of them in one,
+as act runs them. A systemd
+job whose `if:` reads a need's outputs, which act's dry run cannot see, runs too, and so does one behind it whose
+`runs-on` names `<prefix>-systemd`; one whose need failed is skipped, as act skips any job then. Inside, act runs
+the job in host mode as `runner`, your uid (1001 for root), with passwordless sudo, lingering, its systemd user
+manager running. bana's view says so before act starts (`→ background-linux: next, in a systemd container`),
+then shows the job as any other.
+
+The container is unprivileged: Docker's default capabilities, seccomp and AppArmor profile, a cgroup namespace
+of its own (writable in its own subtree only, which needs Docker 28 or later and rootful Docker), no device, no
+Docker socket, no namespace of the host's, and every mount read-only (the checkout, and a linked worktree's
+repository; of act's cache, its cached actions alone; the event, secrets and vars files go in as copies). Its
+network is the run's (`act.network`), `none` too, but never another's: with `host` or `container:…` it is on
+Docker's bridge, and bana says so. Its uploads come back into act's artifact directory, checked as plain files.
+Docker, ssh and the image's timers are masked. The act inside is the pinned Linux act 0.2.89 for the container's CPU,
+downloaded once into `~/.bana/act-linux` and checked against its sha256. What it says goes to
+`~/.bana/<prefix>/ci/last.systemd.log` (the daemon's: `systemd.log` in the build), and only the job's own lines
+reach the run's log. Ctrl-C (or the daemon's cancel) reaches the act running then, once; the container goes
+before the run ends, also when bana is killed.
+
+How these runs differ from GitHub's:
+- The jobs a systemd job needs run again inside its container, hidden, in host mode, as `runner` in
+  `act.image` (an image-labelled need runs in `act.image` too). A need that fails there fails the systemd job,
+  with the side log's path. A need on this machine itself (a Mac's job, in act's host mode) has no place there:
+  the systemd job is *not run here (needs macos, which runs on this machine itself, not in a container)*.
+- What the container holds, a systemd job reads, as root through sudo: the whole checkout as it is here,
+  `.gitignore`d files too (act's own containers get a copy without them), the cached actions, and the run's
+  secrets (`GITHUB_TOKEN`, gh's by default, or a `--secret-file`'s copy), which the act inside holds for the
+  steps that ask for them. By hand that is your own code on your own machine: keep what you would not hand a
+  job out of the checkout. The daemon's builds and bana split's runner build fresh clones.
+- A job that needs a systemd job is not run (act runs a job with the jobs it needs): *not run here (needs
+  background-linux, a systemd job)*. `bana add` names these; drop the need, or accept that.
+- Without Docker 28, or with rootless Docker, systemd jobs are *not run here* with the reason, and the build
+  still passes, as a macOS job does on Linux.
+- Inside: no `DynamicUser=` system units (226/NAMESPACE), no `PrivateUsers=` user units (217/USER), other
+  sandboxing options are skipped silently, `/run/user/<uid>` is `noexec`, and `systemd-run --user` and
+  `busctl --user` need a step that installs `dbus-user-session` (`systemctl --user` works without it).
+- LIVE-CHECK (not yet run on these): a Mac with OrbStack, and one with Docker Desktop, in a scratch
+  repository whose `.github/workflows/ci.yml` is [tests/fixtures/systemd/ci.yml](tests/fixtures/systemd/ci.yml)
+  (prefix `wid`; tests/systemd.sh runs only on Linux): `bana ci` passes `sd`, each entry of `sd2` and `gated`,
+  and says `after` is not run here with its reason; uid 501 reads the checkout; Ctrl-C mid-job, and `kill -9`
+  of `bana ci` mid-job, leave no `bana-systemd-*` container (`docker exec -i` holding the lifeline through the
+  Mac's Docker engine); with the daemon (`bana add`, a push), a cancel from its page stops the job inside its
+  container and ends the build; and `--x64` under Rosetta.
 
 Limits worth knowing:
 - act uses your working tree only for a checkout step without `ref:` (or with `ref:` equal to the current ref).
@@ -323,7 +393,7 @@ Every value must be printable ASCII.
 
 ## Releases
 
-Any build that passed can be a release. Pick its version, read what it holds, then publish it, or not:
+Any build of the whole workflow that passed can be a release. Pick its version, read what it holds, then publish it, or not:
 
 ```sh
 gh auth refresh -h github.com -s workflow  # once, before the first release: gh may need the workflow scope
@@ -385,7 +455,9 @@ The wizard checks first, shows the plan and what becomes public, and takes your 
 repository with gh, or opens GitHub's new-repository page filled in. The public repository holds a README and
 bana's own workflow, which fetches each pushed commit with a read-only deploy key, builds it with act, and prints
 only its steps; the full output is encrypted to a key on your machine, and the daemon writes it to the code's
-repository (a commit comment) and to its page, labelled as a remote run with a link to it.
+repository (a commit comment) and to its page, labelled as a remote run with a link to it. Jobs that need
+systemd run there as `bana ci` runs them here, each in an unprivileged systemd container, which cannot see the
+runner's processes (its memory holds the deploy key); macOS jobs do not run there.
 
 ```sh
 bana split plan                  # what it would do; changes nothing
@@ -403,8 +475,8 @@ bana split off                   # undo: the deploy key first; the repository st
 | On | `bana up` makes | Labels |
 |---|---|---|
 | a Mac | a macOS runner as a LaunchAgent, so it runs in your login session: real CoreAudio, real USB devices | `<prefix>-macos`, `osx-arm64` |
-| a Mac | Linux runners in two OrbStack machines: `bana` on the Mac's CPU, `bana-x64` (x86_64 through Rosetta) | `<prefix>-linux`, `linux-arm64` or `linux-x64` |
-| Linux | Linux runners as systemd services (a Proxmox VM or container, any Debian/Ubuntu) | `<prefix>-linux`, `linux-<cpu>` |
+| a Mac | Linux runners in two OrbStack machines: `bana` on the Mac's CPU, `bana-x64` (x86_64 through Rosetta) | `<prefix>-linux`, `<prefix>-systemd`, `linux-arm64` or `linux-x64` |
+| Linux | Linux runners as systemd services (a Proxmox VM or container, any Debian/Ubuntu) | `<prefix>-linux`, `<prefix>-systemd`, `linux-<cpu>` |
 
 Every runner also gets `self-hosted` and the machine's name, plus any `--label`. A machine with USB audio devices
 adds `usb-audio` and `usb-<vid>-<pid>` for each (see [USB audio](#usb-audio)). `<prefix>` comes from your
@@ -431,9 +503,9 @@ evaluate every job's `runs-on` (matrix entries one by one) and
 says where each would run: here, under `bana ci` and the daemon, and in a pool of `bana up` runners. The
 workflow is bana.conf's `workflow`, else `ci.yml`, else the only one with `workflow_dispatch`. A job whose
 `runs-on` or matrix reads `needs.` is decided at run time. A label
-bana does not know is asked about on a terminal (`linux`, `mac`, `skip` or an image) and becomes an
+bana does not know is asked about on a terminal (`linux`, `mac`, `systemd`, `skip` or an image) and becomes an
 `act.platform.*` key; without a terminal it is proposed as `skip unknown label`. Notes follow, with the file and
-line: a matrix whose entries go to different places here, a step that needs systemd, a CPU a container cannot give, `$RUNNER_ENVIRONMENT`
+line: a matrix whose entries go to different places here, a step that needs systemd on a job not on `<prefix>-systemd`, a job that needs a systemd job (not run here), a CPU a container cannot give, `$RUNNER_ENVIRONMENT`
 in a script, a checkout `ref:`.
 
 It then proposes `.github/bana.conf` (a new file, or an appended `# bana add DATE` block of the keys it lacks)
@@ -495,7 +567,7 @@ Every key can be overridden by `BANA_<KEY>` in the environment (`plan.path.rust`
 | `act.image` | `catthehacker/ubuntu:act-24.04` | the image `bana ci` runs Linux jobs in |
 | `act.network` | `bridge` | the Docker network of Linux jobs: `bridge` gives each job a localhost of its own, as on GitHub; `host` (act's default) shares the Docker host's between all of them |
 | `act.args` | | more act options for `bana ci` and the daemon's builds (`--reuse`) |
-| `act.platform.<label>` | see [bana ci](#bana-ci-the-workflow-on-this-machine) | where `bana ci` and the daemon run jobs with this runs-on label: `linux`, `mac`, `skip [reason]` or an image (`bana add` writes these) |
+| `act.platform.<label>` | see [bana ci](#bana-ci-the-workflow-on-this-machine) | where `bana ci` and the daemon run jobs with this runs-on label: `linux`, `mac`, `systemd`, `skip [reason]` or an image (`bana add` writes these) |
 | `act.docker_config` | `~/.bana/docker` | the Docker config act pulls with: bana's own, without your logins, so macOS never asks for your Keychain password; `~/.docker` for private images |
 | `ci.log` | `yes` | `bana ci` keeps act's output in `~/.bana/<prefix>/ci/last.log` for `bana fix`, through a pipe, so Linux jobs print without colours; `no` gives act your terminal, and keeps nothing |
 | `daemon.*` | | which pushes the daemon builds, and how ([docs/DAEMON.md](docs/DAEMON.md#settings)) |
@@ -585,9 +657,13 @@ make its installer per-user, with `install-hook.sh` (shipped in each archive) as
 audio devices with sudo.
 
 On a Mac, `bana add --check` finds a place for every job of it, and still exits 1: `package`'s matrix splits
-over machines (the Linux targets in containers, `osx-arm64` on the Mac itself), and act runs every Linux
-container at one CPU, so a run there builds only the arm64 targets. Its notes also name `background-linux`,
-which needs systemd that act's containers do not have, and a `$RUNNER_ENVIRONMENT` check in a script.
+over machines (the Linux targets in containers, `osx-arm64` on the Mac itself). `background-linux`, which needs
+systemd, runs on `example-systemd`, in a systemd container under bana ci. Its notes name `package`, which needs
+`background-linux` and so is not run under bana (act runs a job with the jobs it needs), and a
+`$RUNNER_ENVIRONMENT` check in a script. So as it is, the daemon's builds of the example make no package
+archives, and a release build has no files to offer; with `background-linux` dropped from `package`'s needs,
+`package` runs under bana, and act runs every Linux container at one CPU, so a run there builds only the arm64
+targets.
 
 ### CI on push for the example
 
@@ -634,7 +710,8 @@ git push                                     # 🧱 4m in the menu bar, then ban
 A pull request's checks then show `bana` and `bana/<job>` from the MacBook. A nightly runs from the page:
 *Run now*, a branch at `nightly`, which posts `bana nightly`.
 
-Its first release, as a prerelease to try the whole path once:
+Its first release, as a prerelease to try the whole path once (with `background-linux` dropped from `package`'s
+`needs:` first: else the release build makes no files, and bana does not ask):
 
 ```sh
 gh auth refresh -h github.com -s workflow
@@ -654,14 +731,15 @@ pushes. The workflow stays as it is. Its jobs run on
     runs-on: ${{ fromJSON(vars.EXAMPLE_RUNNER_LINUX || '["self-hosted","example-linux"]') }}
 ```
 
-and `[self-hosted, example-macos]` likewise, and packaging per CPU on `[self-hosted, example-linux, linux-x64]`
-and so on: bana makes the same labels. `EXAMPLE_RUNNER_LINUX` and `EXAMPLE_RUNNER_MACOS` (JSON label lists)
-send the jobs elsewhere without a change to the workflow.
+and `[self-hosted, example-macos]` and `[self-hosted, example-systemd]` (`background-linux`) likewise, and
+packaging per CPU on `[self-hosted, example-linux, linux-x64]` and so on: bana makes the same labels.
+`EXAMPLE_RUNNER_LINUX`, `EXAMPLE_RUNNER_MACOS` and `EXAMPLE_RUNNER_SYSTEMD` (JSON label lists) send the jobs
+elsewhere without a change to the workflow.
 
 ## Commands
 
 ```sh
-bana ci [TIER] [-j JOB] [--x64] [--list] [--event FILE] [-- ACT-OPTIONS]
+bana ci [TIER] [-j JOB] [-v] [--x64] [--list] [--event FILE] [-- ACT-OPTIONS]
 bana fix [BUILD | last | --log FILE|-] [--open | --headless]   # and brief, list, push, drop: docs/FIX.md
 bana report [BUILD | last | --log FILE|-] [--json]   # the CI report, per standard
 bana installer DIST (--tag T | --label L)   # the project's install.sh, install.ps1 and SHA256SUMS

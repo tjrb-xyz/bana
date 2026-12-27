@@ -362,7 +362,7 @@ impl Registry {
                     &prefix,
                     "running",
                     json!({"id": b.id, "ref": b.git_ref, "sha": b.sha, "tier": b.tier,
-                        "trigger": b.trigger, "asked": b.asked, "queued_at": queued_at,
+                        "trigger": b.trigger, "asked": b.asked, "job": b.job, "queued_at": queued_at,
                         "waiting": null}),
                 ));
             }
@@ -800,7 +800,7 @@ echo "end $BANA_BUILD" >>"$ctl/order"
         );
         // Run now goes to the front, of every project's; a pause holds the
         // pushes of the project it is on, and no other's.
-        let now = b.run_now("main", "nightly").unwrap();
+        let now = b.run_now("main", "nightly", None).unwrap();
         a.set_paused(true);
         assert_eq!(
             line(&r),
