@@ -361,6 +361,20 @@ check "split runner systemd: Docker 1.47: nothing of it in public" bash -c "! gr
 sd_build BANA_JOB=sd
 check "split runner systemd: BANA_JOB=sd: the probe takes -j sd" has "$FAKE_STATE/act.probe" " -j sd "
 check "split runner systemd: BANA_JOB=sd: sd runs in its container" same "$st $(inner_jobs | cut -d' ' -f1)" "0 sd"
+# The run's one systemd job is one the probe cannot see (BANA_JOB=gated: its if: is on plan's
+# output, which a dry run does not have): the workflow names wid-systemd, so act's skip of it
+# still brings it to its container. (The recordings, cut to that run: sdenv reads them from sdfx.)
+mkdir -p "$T/w/gatedfx"
+cp "$sdfx/list.txt" "$T/w/gatedfx/"
+grep '"jobID":"plan"' "$sdfx/probe.jsonl" >"$T/w/gatedfx/probe.jsonl"
+grep -v '"jobID":"sd"' "$sdfx/first.jsonl" >"$T/w/gatedfx/first.jsonl"
+sed 's#"job":"ci/sd  ","jobID":"sd"#"job":"ci/gated","jobID":"gated"#' "$sdfx/inner-sd.jsonl" >"$T/w/gatedfx/inner-sd.jsonl"
+sdfx_all=$sdfx sdfx=$T/w/gatedfx
+sd_build BANA_JOB=gated
+sdfx=$sdfx_all
+check "split runner systemd: BANA_JOB=gated, which the probe cannot see: it runs in its container" same "$st $(inner_jobs)" "0 gated "
+check "split runner systemd: BANA_JOB=gated: its result in act.jsonl" grep -q '"jobID":"gated".*"jobResult":"success"' "$d/out/act.jsonl"
+check "split runner systemd: BANA_JOB=gated: the console has it, by its id" grep -qx 'gated: ok' "$T/out"
 # No label with the place systemd: no probe, no container, act as before.
 printf 'act.platform.wid-systemd = skip\n' >>.github/bana.conf
 bash "$bana" split render >"$T/w/b3.yml"

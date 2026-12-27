@@ -12,7 +12,8 @@
 # A run (lib/act.sh's act_both; on the runner, split_runner_build):
 #   sd_probe   a dry run of the workflow, with the systemd labels on an image no one has: each
 #              job entry act would start (id, act's name, matrix), and which run in a systemd
-#              container. None: the run is as before, act alone.
+#              container. None, and the workflow names no systemd label (sd_named): the run
+#              is as before, act alone.
 #   sd_next    bana's line for each of those before act starts: next, or not run here (why)
 #   then act, with the systemd labels on no place (act skips their jobs), and then
 #   sd_after   a job that needs a systemd job is not run here (act runs a job with the jobs it
@@ -105,6 +106,17 @@ sd_probe() { # PROBE ACT-ARGUMENT...
       print id "\t" nm "\t" mx "\t" (img == "bana-systemd-probe" ? 1 : 0)
     }' "$out.raw" >"$out"
   rm -f "$out.raw"
+}
+
+# Whether WORKFLOW names a systemd label (sd_labels). Then sd_after runs even when the probe
+# found no systemd job: one it cannot see (an if: on its needs' outputs, which a dry run does
+# not have) may be the run's only one, and sd_after takes it from act's skip.
+sd_named() { # WORKFLOW
+  local l
+  for l in $sd_labels; do
+    if grep -qiF -- "$l" "$1" 2>/dev/null; then return 0; fi
+  done
+  return 1
 }
 
 # Before act starts: bana's line for each systemd job's entry, next, or not run here and why.

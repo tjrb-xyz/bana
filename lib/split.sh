@@ -180,8 +180,9 @@ split_runner_act() { # DIR ACT (in the background: a subshell, whose settings ar
   sd_root=$d/src sd_wf=$d/src/.github/workflows/$split_workflow sd_probe_file=$d/probe sd_log=$d/out/systemd.log
   # shellcheck disable=SC2034 # lib/systemd.sh's settings
   sd_art=$d/art sd_name=bana-systemd-${BANA_ID:-run} sd_life='' sd_stop='' sd_live=''
+  # A systemd job the probe found, or one it cannot (sd_named), which sd_after takes from act's skip.
   if [[ -n ${sd_labels// /} ]] && sd_probe "$sd_probe_file" "${args[@]}" &&
-    awk -F'\t' '$4 == 1 { f = 1 } END { exit !f }' "$sd_probe_file"; then
+    { awk -F'\t' '$4 == 1 { f = 1 } END { exit !f }' "$sd_probe_file" || sd_named "$sd_wf"; }; then
     # The probe fetched the actions into act's cache, which each container gets a copy of.
     sys=1 sd_args+=(--action-offline-mode)
     : >"$sd_log"

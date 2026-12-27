@@ -347,8 +347,9 @@ act_sd() {
 # act's dry run still runs a host job's steps (-self-hosted): for it, every label goes to
 # the image, where a dry run runs nothing (the last -P wins).
 # With labels whose place is systemd, this dry run is lib/systemd.sh's probe (sd_probe), which
-# also finds the job entries that run in systemd containers (act_sys: some do, so act_both
-# runs); a fix round, offline already, still probes, fetching nothing.
+# also finds the job entries that run in systemd containers (act_sys: some do, or the workflow
+# names a systemd label, so act_both runs); a fix round, offline already, still probes,
+# fetching nothing.
 act_actions() {
   local a i off='' dry=()
   for a in "${args[@]}"; do [[ $a != --action-offline-mode ]] || off=1; done
@@ -356,12 +357,12 @@ act_actions() {
     act_sdtmp=$(mktemp -d "${TMPDIR:-/tmp}/bana-sd.XXXXXX")
     sd_probe_file=$act_sdtmp/probe
     if sd_probe "$sd_probe_file" "${args[@]}"; then
-      if awk -F'\t' '$4 == 1 { f = 1 } END { exit !f }' "$sd_probe_file"; then act_sys=1; fi
-    else
+      # A systemd job the probe found, or one it cannot (sd_named): act_both, whose sd_after
+      # takes the latter from act's skip.
+      if awk -F'\t' '$4 == 1 { f = 1 } END { exit !f }' "$sd_probe_file" || sd_named "$wf"; then act_sys=1; fi
+    elif sd_named "$wf"; then
       # Said only when the workflow names a systemd label: the dry run fails for other reasons too.
-      for a in $sd_labels; do
-        if grep -qiF -- "$a" "$wf"; then warn "act's dry run failed, so no job that needs systemd runs here"; break; fi
-      done
+      warn "act's dry run failed, so no job that needs systemd runs here"
     fi
     [[ -n $off ]] || args+=(--action-offline-mode)
     return 0

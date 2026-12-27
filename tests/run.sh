@@ -1061,7 +1061,9 @@ sed 's/wid-systemd/wid-linux/' "$sdfx/ci.yml" >.github/workflows/ci.yml
 FAKE_ACT_PROBE_EXIT=1 sdci bash "$bana" ci >"$T/out" 2>&1 || true
 check "ci systemd: a failed probe of a workflow without a systemd label says nothing of it" lacks "$T/out" "act's dry run failed"
 git checkout -q .github/workflows/ci.yml
-# No job of the run needs systemd (the probe finds none): act is exec'd as before.
+# No job of the run needs systemd (the probe finds none, the workflow names no systemd label):
+# act is exec'd as before.
+sed 's/wid-systemd/wid-linux/' "$sdfx/ci.yml" >.github/workflows/ci.yml
 for d in hand daemon; do
   rm -f "$FAKE_STATE/act.probe" "$FAKE_STATE/act.pid" "$FAKE_STATE/docker.run"
   if [[ $d == hand ]]; then
@@ -1074,6 +1076,33 @@ for d in hand daemon; do
   check "ci systemd: none in the run ($d): act is exec'd as before" same "$(cat "$FAKE_STATE/act.pid")" "$p"
   check "ci systemd: none in the run ($d): the probe ran once, no container" same "$(wc -l <"$FAKE_STATE/act.probe" | tr -d ' ') $(cat "$FAKE_STATE/docker.run" 2>/dev/null)" "1 "
 done
+git checkout -q .github/workflows/ci.yml
+# The run's one systemd job is one the probe cannot see (bana ci -j gated: its if: is on plan's
+# output, which a dry run does not have): the workflow names wid-systemd, so act's skip of it
+# still brings it to a container of its own, by hand and under the daemon.
+rm -f "$FAKE_STATE/act.inner" "$FAKE_STATE/docker.run"
+gated_ci() { # COMMAND...: as sdci, but act's probe is that of a run of gated alone: plan's lines
+  env FAKE_ACT_LIST="$(cat "$sdfx/list.txt")" FAKE_ACT_PROBE="$(grep '"jobID":"plan"' "$sdfx/probe.jsonl")" \
+    BANA_SYSTEMD_ACT="$FAKE_STATE/act-linux" "$@"
+}
+FAKE_ACT_OUT=$(grep -v '^\[ci/sd ' "$sdfx/first.txt") FAKE_ACT_OUT_SYSD=$(sed 's#^\[ci/sd  \]#[ci/gated]#' "$sdfx/inner-sd.txt") \
+  gated_ci bash "$bana" ci -j gated >"$T/out" 2>&1 && st=0 || st=$?
+check "ci systemd: a gated job the probe missed, alone in the run: passes" same "$st" 0
+check "ci systemd: a gated job the probe missed, alone in the run: in a container" same "$(inner_jobs)" "gated "
+check "ci systemd: a gated job the probe missed, alone in the run: the view says it is next" has "$T/out" "→ gated: next, in a systemd container"
+check "ci systemd: a gated job the probe missed, alone in the run: and its end" grep -qx '✓ gated' "$T/out"
+check "ci systemd: a gated job the probe missed, alone in the run: counted" grep -q '^2 passed · ' "$T/out"
+check "ci systemd: a gated job the probe missed, alone in the run: no other systemd job named" same "$(grep -c '^→ ' "$T/out")" 1
+check "ci systemd: a gated job the probe missed, alone in the run: not called not run here" lacks "$T/out" "gated: not run here"
+check "ci systemd: a gated job the probe missed, alone in the run: no container left" same "$(ls "$FAKE_STATE/ctr" 2>/dev/null)" ""
+rm -f "$FAKE_STATE/act.inner"
+FAKE_ACT_OUT=$(grep -v '"jobID":"sd"' "$sdfx/first.jsonl") BANA_ACT_LOCKED=1 \
+  FAKE_ACT_OUT_SYSD=$(sed 's#"job":"ci/sd  ","jobID":"sd"#"job":"ci/gated","jobID":"gated"#' "$sdfx/inner-sd.jsonl") \
+  gated_ci bash "$bana" ci -j gated -- --json >"$T/out" 2>"$T/err" && st=0 || st=$?
+check "daemon ci systemd: a gated job the probe missed, alone in the run: passes, in a container" same "$st $(inner_jobs)" "0 gated "
+check "daemon ci systemd: a gated job the probe missed, alone in the run: bana's next line, after act's skip" \
+  awk '/"jobID":"gated".*Skipping unsupported platform/ && !s { s = NR } /"jobID":"gated","matrix":\{\},"msg":"bana: next, in a systemd container"/ && !n { n = NR } END { exit !(s && n && s < n) }' "$T/out"
+check "daemon ci systemd: a gated job the probe missed, alone in the run: its result" grep -q '"jobID":"gated".*"jobResult":"success"' "$T/out"
 
 # The daemon's: JSON, its own act options, an event, secrets and vars (copies in the container).
 sd_world
