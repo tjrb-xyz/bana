@@ -56,7 +56,7 @@ release_main() {
   done
   if [[ -n $dir ]]; then
     echo "$dir:"
-    ls "$dir" | sed 's/^/  /'
+    (cd "$dir" && printf '  %s\n' *)
   elif [[ -n $err && $err != null ]]; then warn "No package yet: $err"
   else warn "Its package is still being made: the page shows it"; fi
   url=$(d_url "$(d_port)" "p=$prefix&release=$tag")
