@@ -808,7 +808,8 @@ check "sd_only: no result, no note" test ! -e "$FAKE_STATE/res"
 awk 'BEGIN { b = sprintf("%c", 92); printf "{\"jobID\":\"sd\",\"msg\":\""; for (i = 0; i < 200000; i++) printf "%su003c%s%sx", b, b, b; print "\"}" }' >"$T/sd-in"
 t0=$SECONDS
 SDIN=$T/sd-in sdx 'sd_only json sd "" /dev/null <"$SDIN"; : >"$sd_probe_file"; sd_first json "$SDIN"' >"$T/out"
-check "sd_only, sd_first: a 2 MB line, in a moment" same "$(grep -c '^P	sd$' "$T/out") $((SECONDS - t0 < 10))" "1 1"
+# Read over and over, 2 MB would take hours: a minute leaves room for the Mac's slower awk on a busy runner.
+check "sd_only, sd_first: a 2 MB line, in a moment" same "$(grep -c '^P	sd$' "$T/out") $((SECONDS - t0 < 60))" "1 1"
 # sd_only passes it whole, or, with mawk (each line cut at 4000 bytes, so no object), drops it.
 check "sd_only: a 2 MB line whole, or (mawk) none of it" bash -c '[[ $(grep -c "^{" "$1") == 0 ]] || cmp -s <(grep "^{" "$1") "$2"' _ "$T/out" "$T/sd-in"
 sdx 'sd_only text sd "ci/sd" "$FAKE_STATE/res"' <"$sdfx/inner-sd.txt" >"$T/out"
