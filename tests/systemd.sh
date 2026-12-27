@@ -174,6 +174,8 @@ git -c user.name=t -c user.email=t@t commit -q -m one
 # act's actions, fetched here (as bana ci's dry run does), for the containers' copies.
 "$act" workflow_dispatch -C "$p" -W "$sd_wf" -P "wid-linux=$image" -P "wid-systemd=$image" --action-cache-path "$T/cache" \
   -n --concurrent-jobs 1 >/dev/null 2>&1 || true
+# What else act's cache may hold: a host-mode workspace of another run's, which no container gets.
+mkdir -p "$T/cache/0a1b2c3d/hostexecutor" && echo private >"$T/cache/0a1b2c3d/hostexecutor/f"
 
 # ---- the container ----------------------------------------------------------------------------
 t0=$SECONDS
@@ -191,7 +193,9 @@ check "container: not privileged, no capability added, its own cgroup namespace,
 check "container: writable cgroups, the one security option" same "$(docker inspect -f '{{json .HostConfig.SecurityOpt}}' "$ctr")" '["writable-cgroups=true"]'
 check "container: every mount read-only (act, the cache, the checkout)" same \
   "$(docker inspect -f '{{range .Mounts}}{{.Destination}}={{.RW}}{{println}}{{end}}' "$ctr" | sed '/^$/d' | sort)" \
-  "$(printf '%s\n' /bana/bin/act=false /bana/in/cache=false "$p=false" | sort)"
+  "$({ printf '%s\n' /bana/bin/act=false "$p=false"; for a in "$T/cache"/*@*; do [[ ! -d $a ]] || echo "/bana/in/cache/${a##*/}=false"; done; } | sort)"
+check "container: of act's cache, its actions alone (not another run's workspace)" same \
+  "$(docker exec "$ctr" sh -c 'ls /bana/in/cache; test ! -e /home/runner/.cache/act/0a1b2c3d && echo none' | grep -v '@' | tr '\n' ' ')" "none "
 check "container: runner, the uid here (1001 for root)" same "$(docker exec "$ctr" id -u runner)" "$(($(id -u) ? $(id -u) : 1001))"
 check "container: runner's user manager runs (lingering)" same "$(docker exec "$ctr" systemctl is-active "user@$sd_uid.service")" active
 check "container: act's actions, runner's copy" same "$(docker exec "$ctr" stat -c %U /home/runner/.cache/act/actions-upload-artifact@v4)" runner
@@ -382,6 +386,87 @@ check "hand: Ctrl-C: its always() step ran" has "$ci/last.log" "| always ran"
 check "hand: Ctrl-C: stopped" same "$st $(sed -n 's/^stopped=//p' "$ci/last.env")" "1 1"
 check "hand: Ctrl-C: no container left" same "$(docker ps -a --format '{{.Names}}' | grep '^bana-systemd-test-ci' || true)" ""
 check "hand: Ctrl-C: no lock left" test ! -e "$T/hand/home/.bana/act.lock"
+# more.yml: a matrix systemd job (each entry in a container of its own, in turn); gated, a systemd
+# job whose if: reads plan's output (the probe cannot see it), and behind it gated2 (systemd) and
+# lin2 (Linux); sdh, a systemd job that needs a Mac's job. Each systemd job counts its network
+# interfaces. Then again on network none, with the Mac's label in act's host mode (as on a Mac).
+cat >.github/workflows/more.yml <<'EOF2'
+name: more
+on: workflow_dispatch
+jobs:
+  plan:
+    runs-on: [self-hosted, test-ci-linux]
+    outputs:
+      go: ${{ steps.p.outputs.go }}
+    steps:
+      - id: p
+        run: echo go=true >>"$GITHUB_OUTPUT"
+  m:
+    needs: plan
+    strategy:
+      matrix:
+        n: [1, 2]
+    runs-on: [self-hosted, test-ci-systemd]
+    steps:
+      - run: |
+          echo "m${{ matrix.n }} host $(hostname) start $(date +%s%N)"
+          sleep 2
+          echo "m${{ matrix.n }} end $(date +%s%N)"
+  gated:
+    needs: plan
+    if: needs.plan.outputs.go == 'true'
+    runs-on: [self-hosted, test-ci-systemd]
+    steps:
+      - run: echo "gated nics $(ls /sys/class/net | grep -cvx lo)"
+  gated2:
+    needs: gated
+    runs-on: [self-hosted, test-ci-systemd]
+    steps:
+      - run: echo "gated2 user manager $(systemctl --user is-system-running)"
+  lin2:
+    needs: gated
+    runs-on: [self-hosted, test-ci-linux]
+    steps:
+      - run: echo lin2
+  mac:
+    runs-on: [self-hosted, test-ci-macos]
+    steps:
+      - run: echo mac ran
+  sdh:
+    needs: mac
+    runs-on: [self-hosted, test-ci-systemd]
+    steps:
+      - run: echo sdh ran
+EOF2
+git add -A
+git -c user.name=t -c user.email=t@t commit -q -m more
+more() { # [ACT-OPTION...]: bana ci of more.yml, by hand
+  env HOME="$T/hand/home" PATH="$T/hand/bin:$PATH" BANA_SYSTEMD_ACT="$act" CARGO_TARGET_DIR="$T/none" BANA_WORKFLOW=more.yml \
+    "${BASH_UNDER_TEST:-bash}" "$here/../bin/bana" ci ${1+-- "$@"}
+}
+more >"$T/more.out" 2>&1 && st=0 || st=$?
+check "more: passes" same "$st" 0
+check "more: each matrix entry, under its own name" same "$(grep -cxE '✓ m-[12]' "$T/more.out")" 2
+h1=$(sed -n 's/.*| m1 host \([^ ]*\) start.*/\1/p' "$ci/last.log") h2=$(sed -n 's/.*| m2 host \([^ ]*\) start.*/\1/p' "$ci/last.log")
+check "more: in a container each" same "$([[ -n $h1 && -n $h2 && $h1 != "$h2" ]] && echo apart)" apart
+e1=$(sed -n 's/.*| m1 end \([0-9]*\).*/\1/p' "$ci/last.log") s2=$(sed -n 's/.*| m2 host [^ ]* start \([0-9]*\).*/\1/p' "$ci/last.log")
+check "more: one after the other" same "$([[ -n $e1 && -n $s2 ]] && ((e1 < s2)) && echo in-turn)" in-turn
+check "more: gated, which the probe cannot see, runs" grep -qx '✓ gated' "$T/more.out"
+check "more: on Docker's bridge (act.network's bridge)" has "$ci/last.log" "| gated nics 1"
+check "more: gated2, behind it, runs in a container too" same \
+  "$(grep -cx '✓ gated2' "$T/more.out") $(grep -c '| gated2 user manager running' "$ci/last.log")" "1 1"
+check "more: lin2, behind it, is not run here" has "$T/more.out" "– lin2: not run here (needs gated, a systemd job)"
+check "more: sdh needs a Mac's job, not run on Linux" has "$T/more.out" "– sdh: not run here (needs mac, which is not run here)"
+check "more: the count" grep -q '^5 passed, 3 not run here · ' "$T/more.out"
+check "more: no container left" same "$(docker ps -a --format '{{.Names}}' | grep '^bana-systemd-test-ci' || true)" ""
+more --network none -P test-ci-macos=-self-hosted >"$T/more.out" 2>&1 && st=0 || st=$?
+check "more, network none: passes" same "$st" 0
+check "more, network none: the systemd containers have none too" has "$ci/last.log" "| gated nics 0"
+check "more, network none: and their act still serves its jobs (on their loopback)" grep -qx '✓ gated2' "$T/more.out"
+check "more: a Mac's job in host mode: sdh, which needs it, is not run here, and says why" has "$T/more.out" \
+  "– sdh: not run here (needs mac, which runs on this machine itself, not in a container)"
+check "more, network none: the count" grep -q '^6 passed, 2 not run here · ' "$T/more.out"
+check "more, network none: no container left" same "$(docker ps -a --format '{{.Names}}' | grep '^bana-systemd-test-ci' || true)" ""
 cd "$p"
 
 # ---- bana split's runner: the same, on GitHub's side (bana.yml's runner.sh, as rendered) ---------

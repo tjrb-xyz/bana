@@ -413,6 +413,8 @@ act_both() { # ACT-ARGUMENT...
   # shellcheck source=/dev/null # lib/split.sh, checked on its own (it sources this file)
   [[ -n ${split_act_version:-} ]] || source "$bana_root/lib/split.sh"
   act_linux "$sd_arch" || warn "jobs that need systemd: $sd_err"
+  # A systemd container shares no other's network (sd_up): it says so when the run's is one.
+  case $sd_net in host | container:*) warn "jobs that need systemd: on Docker's bridge, not network $sd_net" ;; esac
   sd_next "$mode"
   [[ -z $act_stop ]] || return 130
   # What act says also goes to 1 and 2 in act_sdtmp, for sd_after: .done marks each copy's end.

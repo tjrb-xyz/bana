@@ -12,7 +12,8 @@
 function out(s) { print s; fflush() }
 function paint(c, s) { return tty ? "\033[" c "m" s "\033[0m" : s }
 function trim(s) { sub(/^ +/, "", s); sub(/ +$/, "", s); return s }
-function stepname(s) { sub(/^(Main|Pre|Post) /, "", s); sub(/ \[[0-9.]+[a-zµ]*s\]$/, "", s); return s }
+# A step's name, without its stage or its time (Go's duration: 12.3ms, 2.5s, 1m23.4s, 1h2m3s).
+function stepname(s) { sub(/^(Main|Pre|Post) /, "", s); sub(/ \[[0-9.hmnsuµ]*s\]$/, "", s); return s }
 # Why a job act skipped for want of LABEL was not run here, by LABEL's place ('': not said, as
 # for self-hosted, which every self-hosted job has, or a label that has a place).
 function reason(label, l, v, r) {
@@ -126,6 +127,10 @@ END {
   # act skipped it for a systemd label, and bana said nothing of it (its dry run failed).
   for (j in sysskip)
     if (!(j in apart) && !(j in skip) && !(j in started)) { out(paint(2, "– " j ": not run here (" sysskip[j] ": a job that needs systemd)")); notrun++ }
+  # bana said it was next, and it never started there (its if:, there, was false): skipped, also
+  # with -j (it is of the run).
+  for (j in apart)
+    if (!(j in started) && !(j in skip) && !(j in ended)) { out(paint(2, "– " j ": skipped (its if: was false, or a job it needs did not pass)")); skipped++ }
   if (only == "")
     for (i = 1; i <= jobs; i++)
       if (!ran(order[i])) { out(paint(2, "– " order[i] ": skipped (its if: was false, or a job it needs did not pass)")); skipped++ }

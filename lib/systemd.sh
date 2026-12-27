@@ -33,7 +33,7 @@
 #   sd_args       act's arguments for the run (an array)
 #   sd_labels     the systemd labels, lowercase, each between spaces: " wid-systemd "
 #   sd_image      the containers' image                  sd_arch   linux/arm64 or linux/amd64
-#   sd_net        their network (none: Docker's bridge)  sd_label  the daemon's prefix, or none
+#   sd_net        their network (see sd_up)              sd_label  the daemon's prefix, or none
 #   sd_bin        the Linux act each container runs      sd_cache  act's action cache here
 #   sd_root       the checkout                           sd_wf     the workflow
 #   sd_probe_file the probe's entries (sd_probe)         sd_log    what act said in each
@@ -225,10 +225,12 @@ sd_first() { # MODE OUT...
 
 # After act's first run, whose output is in OUT... (its stdout and stderr, as copied): a job
 # that needs a systemd job is not run (act runs a job with the jobs it needs); each systemd job,
-# in the probe's order, in a container of its own, but one whose need failed, or was not run
-# here, or that act would not have run (its if:), and none once sd_stop is set. A systemd job
+# in the probe's order, in a container of its own, but one whose need was not run here, or that
+# act would not have run (its if:), or whose need failed (skipped, as act skips a Linux job then:
+# bana says nothing more of it), and none once sd_stop is set. A systemd job
 # act skipped for its label that the probe missed (an if: on its needs' outputs, which a dry
-# run does not have) runs too. Its status: the first failure's.
+# run does not have) runs too, and so does one behind a job bana started that neither act nor
+# the probe could place (sd_behind). Its status: the first failure's.
 sd_after() { # MODE OUT...
   local mode=$1 st=0 rc f id e x cl ids printed failed sysskip unplaced started=' '
   shift
@@ -262,7 +264,7 @@ sd_after() { # MODE OUT...
     if [[ $sysskip != *" $id "* ]]; then
       cl=$(sd_closure "$id")
       x=$(sd_first_of "$cl" "$id" "$failed")
-      if [[ -n $x ]]; then sd_say_id "$mode" "$id" "not run here: needs $x, which failed"; failed="$failed$id "; continue; fi
+      if [[ -n $x ]]; then failed="$failed$id "; continue; fi
       x=$(sd_first_of "$cl" "$id" "$unplaced")
       if [[ -n $x ]]; then sd_say_id "$mode" "$id" "not run here: needs $x, which is not run here"; continue; fi
       # act said nothing of it: it skipped it for its if:, or for a need's, unless a need runs
@@ -270,12 +272,51 @@ sd_after() { # MODE OUT...
       [[ -n $(sd_first_of "$cl" "$id" "$started") ]] || continue
     fi
     started="$started$id "
-    rc=0
+    rc=0 sd_away=''
     sd_one "$mode" "$id" || rc=$?
     if ((rc)); then failed="$failed$id "; ((st)) || st=$rc; fi
+    [[ -z $sd_away ]] || unplaced="$unplaced$id "
   done
+  x=0
+  [[ $started == ' ' ]] || sd_behind || x=$?
+  ((st)) || st=$x
   rm -f "$f.first"
   return "$st"
+}
+# The jobs behind one bana started that neither act's run nor the probe could place: act said
+# nothing of them (a need of theirs had no result there) and the probe skipped them (an if: on
+# a need's outputs, below them). In act -l's order, so after their needs: one whose runs-on names
+# a systemd label and no other the run maps (sd_runs_on) runs in a container of its own too; any
+# other is not run here. Uses sd_after's locals; its status: the first failure's.
+sd_behind() {
+  local id nm e x cl rc s=0 probed
+  probed=" $(awk -F'\t' '!($1 in s) { s[$1]; printf "%s ", $1 }' "$f")"
+  while IFS=$'\t' read -r id nm; do
+    [[ -z ${sd_stop:-} ]] || break
+    [[ $printed != *" $id "* && $probed != *" $id "* && $ids != *" $id "* ]] || continue
+    cl=$(sd_closure "$id")
+    x=$(sd_first_of "$cl" "$id" "$started")
+    [[ -n $x ]] || continue
+    ids="$ids$id "
+    if ! sd_runs_on "$id"; then
+      sd_say "$mode" "$id"$'\t'"$nm"$'\t{}\t0' "not run here: needs $x, a systemd job"
+      continue
+    fi
+    e=$id$'\t'$nm$'\t{}\t1'
+    printf '%s\n' "$e" >>"$f"
+    if [[ -n $sd_gate ]]; then sd_say "$mode" "$e" "not run here: $sd_gate"; continue; fi
+    x=$(sd_first_of "$cl" "$id" "$failed")
+    if [[ -n $x ]]; then failed="$failed$id "; continue; fi
+    x=$(sd_first_of "$cl" "$id" "$unplaced")
+    if [[ -n $x ]]; then sd_say "$mode" "$e" "not run here: needs $x, which is not run here"; continue; fi
+    sd_say "$mode" "$e" "next, in a systemd container"
+    started="$started$id "
+    rc=0 sd_away=''
+    sd_one "$mode" "$id" || rc=$?
+    if ((rc)); then failed="$failed$id "; ((s)) || s=$rc; fi
+    [[ -z $sd_away ]] || unplaced="$unplaced$id "
+  done < <(sd_listed)
+  return "$s"
 }
 # The first line of LINES, but ID, in SET (" a b "), or nothing.
 sd_first_of() { # LINES ID SET
@@ -285,25 +326,124 @@ sd_first_of() { # LINES ID SET
   done
   return 0
 }
+# The workflow's jobs as act -l lists them (needs first): ID<TAB>NAME, NAME as act's JSON has it
+# (WORKFLOW/JOB), a line each.
+sd_listed() {
+  "${sysd_act[@]}" -l -C "$sd_root" -W "$sd_wf" </dev/null 2>/dev/null 9>&- | awk '
+    function trim(s) { gsub(/^ +| +$/, "", s); return s }
+    !a { a = index($0, "Job ID"); b = index($0, "Job name"); c = index($0, "Workflow name"); d = index($0, "Workflow file")
+      if (!(a && b > a && c > b && d > c)) a = 0; next }
+    { id = trim(substr($0, a, b - a)); nm = trim(substr($0, c, d - c)) "/" trim(substr($0, b, c - b)); gsub(/[\\"]/, "\\\\&", nm)
+      gsub(/[\001-\037]/, "", nm); if (id ~ /^[A-Za-z0-9_.-]+$/) print id "\t" nm }' || true
+}
+# Whether job ID's runs-on, as the workflow writes it (a list, or an expression), names a
+# systemd label (sd_labels) and no other label the run maps (sd_args' -P): where act would put a
+# job neither its run nor the probe placed.
+sd_runs_on() { # ID
+  local i a l other=' '
+  for ((i = 0; i < ${#sd_args[@]}; i++)); do
+    case ${sd_args[i]} in
+    -P | --platform) a=${sd_args[i + 1]:-} ;;
+    -P=* | --platform=*) a=${sd_args[i]#*=} ;;
+    -P?*) a=${sd_args[i]#-P} ;;
+    *) continue ;;
+    esac
+    [[ $a == *=* ]] || continue
+    l=$(printf '%s' "${a%%=*}" | tr '[:upper:]' '[:lower:]')
+    [[ $sd_labels == *" $l "* ]] || other="$other$l "
+  done
+  awk -v id="$1" -v sys="$sd_labels" -v other="$other" -v q="'" '
+    function ind(s) { match(s, /^ */); return RLENGTH }
+    /^[ \t]*(#|$)/ { next }
+    { i = ind($0); t = substr($0, i + 1) }
+    i == 0 { injobs = (t ~ /^jobs:[ \t]*$/); jobind = -1; inj = 0; next }
+    !injobs { next }
+    jobind < 0 { jobind = i }
+    i < jobind { next }
+    i == jobind { k = t; sub(/:.*/, "", k); gsub(/"/, "", k); gsub(q, "", k); inj = (k == id); ro = 0; keyind = -1; next }
+    !inj { next }
+    keyind < 0 { keyind = i }
+    i == keyind { ro = (t ~ /^runs-on:/); if (ro) v = v " " substr(t, 9); next }
+    ro && i > keyind { v = v " " t }
+    END {
+      n = split(tolower(v), w, /[^a-z0-9_.-]+/)
+      for (j = 1; j <= n; j++) if (w[j] != "") { if (index(sys, " " w[j] " ")) s = 1; else if (index(other, " " w[j] " ")) o = 1 }
+      exit !(s && !o)
+    }' "$sd_wf"
+}
 
-# ID in a systemd container of its own: up, its act (its lines through sd_only, all of them to
-# sd_log), its uploads back (unless stopped), down. Its status: act's, or 1 when the container
-# did not start or its uploads were refused, or 130 when a stop came before its act started.
+# ID in systemd containers: each of its entries (the probe's) in one of its own, one after the
+# other, act's --matrix picking it by its values (sd_pick); all of them in one when bana cannot
+# pick them apart (a value that is not a plain string, a whole number or a boolean). Its status:
+# the first failure's.
 sd_one() { # MODE ID
-  local mode=$1 id=$2 rc=0 t m e names files=()
+  local mode=$1 id=$2 st=0 rc e es=()
+  while IFS= read -r e; do es+=("$e"); done < <(awk -F'\t' -v id="$id" '$1 == id' "$sd_probe_file")
+  if ((${#es[@]} > 1)); then
+    for e in "${es[@]}"; do sd_pick "$e" >/dev/null || { es=(); break; }; done
+  else
+    es=()
+  fi
+  if ((${#es[@]} == 0)); then
+    sd_box "$mode" "$id" ''
+    return
+  fi
+  for e in "${es[@]}"; do
+    [[ -z ${sd_stop:-} ]] || break
+    rc=0
+    sd_box "$mode" "$id" "$e" || rc=$?
+    ((st)) || st=$rc
+  done
+  return "$st"
+}
+# act's --matrix values for ENTRY (a line of the probe's), K:V a line each, from its matrix as
+# act wrote it (act matches each as fmt's %v writes the value); fails for a value it cannot.
+sd_pick() { # ENTRY
+  printf '%s\n' "$1" | awk -F'\t' '{
+    s = $3; if (substr(s, 1, 1) != "{" || substr(s, length(s)) != "}") exit 1
+    s = substr(s, 2, length(s) - 2)
+    while (s != "") {
+      if (!match(s, /^"[^"\\]+":/)) exit 1
+      k = substr(s, 2, RLENGTH - 3); s = substr(s, RLENGTH + 1)
+      if (match(s, /^"[^"\\]*"/)) v = substr(s, 2, RLENGTH - 2)
+      else if (match(s, /^(-?[0-9]+|true|false)([,}]|$)/)) { v = substr(s, 1, RLENGTH); sub(/[,}]$/, "", v); RLENGTH = length(v) }
+      else exit 1
+      if (index(k, ":")) exit 1
+      s = substr(s, RLENGTH + 1); print k ":" v
+      if (substr(s, 1, 1) == ",") s = substr(s, 2); else if (s != "") exit 1
+    }
+  }'
+}
+
+# ID (ENTRY of it, or all of it) in a systemd container of its own: up, its act (its lines
+# through sd_only, all of them to sd_log), its uploads back (unless stopped), down. Its status:
+# act's, or 1 when the container did not start or its uploads were refused, or 130 when a stop
+# came before its act started. A need act skipped there for want of a place (one on this
+# machine itself, in act's host mode here) leaves it not run here, saying so (sd_away: set).
+sd_box() { # MODE ID ENTRY
+  local mode=$1 id=$2 rc=0 t m e x names as='' pick='' what files=() gds=()
   t=$(mktemp -d "${TMPDIR:-/tmp}/bana-sd.XXXXXX")
   names=$(sd_names "$id")
-  sd_inner "$id"
+  what=$id
+  if [[ -n $3 ]]; then
+    pick=$(sd_pick "$3")
+    # act names the one entry it runs as the job (sd2, not sd2-1): bana's view, the entry's.
+    as=$(printf '%s\n' "$3" | awk -F'\t' "$sd_unjson"' { n = unjson($2); gsub(/^ +| +$/, "", n); print n }')
+    names=${as%-*}
+    [[ $as == *-* && ${as##*-} =~ ^[0-9]+$ ]] || names=$as as=''
+    what="$id $(printf '%s' "$3" | cut -f3)"
+  fi
+  sd_inner "$id" "$pick"
   while IFS= read -r e; do files+=("$e"); done < <(sd_files)
-  printf '# bana: %s, in a systemd container of %s\n' "$id" "$sd_image" >>"$sd_log"
-  if ! sd_up "$sd_name" "$sd_image" "$sd_arch" "${sd_net:-}" "${sd_label:-}" "$sd_bin" "${sd_cache:-}" "$sd_root" ${files[@]+"${files[@]}"}; then
+  while IFS= read -r e; do gds+=("$e"); done < <(sd_gitdir)
+  printf '# bana: %s, in a systemd container of %s\n' "$what" "$sd_image" >>"$sd_log"
+  if ! sd_up "$sd_name" "$sd_image" "$sd_arch" "${sd_net:-}" "${sd_label:-}" "$sd_bin" "${sd_cache:-}" "$sd_root" ${gds[@]+"${gds[@]}"} ${files[@]+"${files[@]}"}; then
     rm -rf "$t"
     [[ -z ${sd_stop:-} ]] || return 130
-    sd_say_id "$mode" "$id" "not run here: its systemd container did not start"
-    sd_red "systemd job $id did not run: $sd_err"
+    sd_tell "$mode" "$id" "$3" "not run here: its systemd container did not start"
+    sd_red "systemd job $what did not run: $sd_err"
     return 1
   fi
-  [[ -z ${sd_life:-} ]] || sd_lifeline "$sd_name" || true
   # A stop from here on reaches its act (sd_int), or comes before it, and then it does not start.
   sd_live=$sd_name
   if [[ -n ${sd_stop:-} ]]; then
@@ -316,7 +456,7 @@ sd_one() { # MODE ID
   m=$-
   set -m
   (sd_act "$sd_name" "$sd_uid" "${sd_in[@]}") 9>&- \
-    > >(exec 9>&-; trap '' INT; tee -a "$sd_log" | sd_only "$mode" "$id" "$names" "$t/res"; : >"$t/o.done") \
+    > >(exec 9>&-; trap '' INT; tee -a "$sd_log" "$t/all" | SD_AS=$as sd_only "$mode" "$id" "$names" "$t/res"; : >"$t/o.done") \
     2> >(exec 9>&-; trap '' INT; tee -a "$sd_log" >"$t/err"; : >"$t/e.done") &
   sd_child=$!
   [[ $m == *m* ]] || set +m
@@ -324,26 +464,44 @@ sd_one() { # MODE ID
   sd_wait "$sd_child" 2>/dev/null || rc=$?
   sd_child='' sd_live=''
   sd_copied "$t/o" "$t/e"
-  if ((rc)) && [[ -z ${sd_stop:-} && ! -e $t/res ]]; then
-    sd_say_id "$mode" "$id" "not run here: a job it needs failed in its systemd container (its output: $sd_log)"
-    e=$(awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, "") } /^Error: / { sub(/^Error: /, ""); print; exit }' "$t/err")
-    sd_red "systemd job $id did not run: ${e:-its act ended with $rc}"
+  if [[ -z ${sd_stop:-} && ! -e $t/res ]]; then
+    x=$(sd_first "$mode" "$t/all" | awk -F'\t' -v id="$id" '$1 == "S" && $2 != id { print $2; exit }')
+    if ((rc)); then
+      sd_tell "$mode" "$id" "$3" "not run here: a job it needs failed in its systemd container (its output: $sd_log)"
+      e=$(awk '{ gsub(/\033\[[0-9;]*[A-Za-z]/, "") } /^Error: / { sub(/^Error: /, ""); print; exit }' "$t/err")
+      sd_red "systemd job $what did not run: ${e:-its act ended with $rc}"
+    elif [[ -n $x ]]; then
+      sd_tell "$mode" "$id" "$3" "not run here: needs $x, which runs on this machine itself, not in a container"
+      sd_away=1
+    fi
   fi
   if [[ -n ${sd_art:-} && -z ${sd_stop:-} ]] && ! sd_copy_out "$sd_name" "$sd_art"; then
-    sd_red "systemd job $id: its uploads were refused: $sd_err"
+    sd_red "systemd job $what: its uploads were refused: $sd_err"
     ((rc)) || rc=1
   fi
   sd_down "$sd_name"
   rm -rf "$t"
   return "$rc"
 }
+# bana's line for ENTRY of ID, or for each of ID's entries.
+sd_tell() { # MODE ID ENTRY TEXT
+  if [[ -n $3 ]]; then sd_say "$1" "$3" "$4"; else sd_say_id "$1" "$2" "$4"; fi
+}
+# A linked worktree's checkout (bana fix's, git worktree add's) has its git directory elsewhere:
+# the repository's, which its .git names, read-only too (else act there sees no repository).
+sd_gitdir() {
+  [[ -f $sd_root/.git ]] || return 0
+  git -C "$sd_root" rev-parse --path-format=absolute --git-common-dir 2>/dev/null </dev/null 9>&- || true
+}
 
-# sd_in: the arguments of ID's act in its container: sd_args, but for its own platforms, its job,
-# and its own artifact server's directory and action cache. A label whose jobs run in a
-# container (a systemd one, act.image, an image of its own) goes to act's host mode there, as the
-# jobs it needs run again inside; any other (a Mac's, skip) to no place.
-sd_inner() { # ID
-  local i a l v pl=()
+# sd_in: the arguments of ID's act in its container: sd_args, but for its own platforms, its job
+# (PICK: its entry's --matrix values, K:V lines, for act's own), and its own artifact server's
+# directory and action cache. A label whose jobs run in a container (a systemd one, act.image,
+# an image of its own) goes to act's host mode there, as the jobs it needs run again inside; any
+# other (a Mac's, skip) to no place. Its artifact and cache servers listen on the container's
+# loopback, which its jobs (host mode) reach on any network, none too, and no other container.
+sd_inner() { # ID [PICK]
+  local i a l v pl=() mx=()
   sd_in=()
   for ((i = 0; i < ${#sd_args[@]}; i++)); do
     a=${sd_args[i]}
@@ -351,11 +509,19 @@ sd_inner() { # ID
     -P | --platform) i=$((i + 1)); pl+=("${sd_args[i]:-}"); continue ;;
     -P=* | --platform=*) pl+=("${a#*=}"); continue ;;
     -P?*) pl+=("${a#-P}"); continue ;;
-    -j | --job | --container-options | --network | --artifact-server-path | --action-cache-path) i=$((i + 1)); continue ;;
-    -j?* | --job=* | --container-options=* | --network=* | --artifact-server-path=* | --action-cache-path=* | --rm | --rm=*) continue ;;
+    --matrix) i=$((i + 1)); mx+=(--matrix "${sd_args[i]:-}"); continue ;;
+    --matrix=*) mx+=("$a"); continue ;;
+    -j | --job | --container-options | --network | --artifact-server-path | --action-cache-path | --artifact-server-addr | --cache-server-addr) i=$((i + 1)); continue ;;
+    -j?* | --job=* | --container-options=* | --network=* | --artifact-server-path=* | --action-cache-path=* | --artifact-server-addr=* | --cache-server-addr=* | --rm | --rm=*) continue ;;
     esac
     sd_in+=("$a")
   done
+  # An entry's own values, or the run's --matrix (the probe's entries are those it picked).
+  if [[ -n ${2:-} ]]; then
+    mx=()
+    while IFS= read -r a; do mx+=(--matrix "$a"); done <<<"$2"
+  fi
+  sd_in+=(${mx[@]+"${mx[@]}"})
   # Each label once, at its last -P (act's rule), and the systemd ones.
   while IFS='=' read -r l v; do
     if [[ $sd_labels == *" $l "* || ( -n $v && $v != -* ) ]]; then sd_in+=(-P "$l=-self-hosted"); else sd_in+=(-P "$l="); fi
@@ -364,7 +530,8 @@ sd_inner() { # ID
     index($0, "=") { l = tolower(substr($0, 1, index($0, "=") - 1)); if (more && l in val) next
       if (!(l in val)) o[++n] = l; val[l] = substr($0, index($0, "=") + 1) }
     END { for (i = 1; i <= n; i++) print o[i] "=" val[o[i]] }')
-  sd_in+=(-j "$1" --concurrent-jobs 1 --artifact-server-path /home/runner/.bana/artifacts --action-cache-path /home/runner/.cache/act)
+  sd_in+=(-j "$1" --concurrent-jobs 1 --artifact-server-path /home/runner/.bana/artifacts --artifact-server-addr 127.0.0.1
+    --cache-server-addr 127.0.0.1 --action-cache-path /home/runner/.cache/act)
 }
 
 # The files sd_args names (its event, secrets, env, vars and inputs), a line each.
@@ -382,13 +549,14 @@ sd_files() {
   return 0
 }
 
-# NAME, a fresh systemd container of IMAGE for ARCH, on NET (none: Docker's bridge), labelled
-# for the daemon's PREFIX (none: not labelled), ready: act (ACT, read-only, at /bana/bin/act)
-# and act's actions from CACHE (a copy), and a user, runner, uid as here (1001 for root, as on
-# GitHub's runners), in groups sudo, adm and systemd-journal, with sudo, lingering: its systemd
-# user manager runs. Each RO-PATH as here, read-only: a directory, mounted (the checkout, which
-# runner must read); a file, a copy that runner owns (the root here may own it, mode 600).
-# Fails, saying why (sd_err), with the container gone.
+# NAME, a fresh systemd container of IMAGE for ARCH, on NET (empty, host or container:...:
+# Docker's bridge, as a container shares no other's network; none: none), labelled for the
+# daemon's PREFIX (none: not labelled), ready: act (ACT, read-only, at /bana/bin/act) and act's
+# actions from CACHE (each mounted read-only, then copied), and a user, runner, uid as here (1001
+# for root, as on GitHub's runners), in groups sudo, adm and systemd-journal, with sudo,
+# lingering: its systemd user manager runs. Each RO-PATH as here, read-only: a directory, mounted
+# (the checkout, which runner must read); a file, a copy that runner owns (the root here may own
+# it, mode 600). Fails, saying why (sd_err), with the container gone.
 sd_up() { # NAME IMAGE ARCH NET PREFIX ACT CACHE [RO-PATH...]
   local n=$1 img=$2 arch=$3 net=$4 lbl=$5 bin=$6 cache=$7 x p e s w end in=() files=() opts=() c=()
   shift 7
@@ -401,8 +569,16 @@ sd_up() { # NAME IMAGE ARCH NET PREFIX ACT CACHE [RO-PATH...]
     if [[ -d $x ]]; then sd_ro "$x"; elif [[ -f $x ]]; then files+=("$x"); fi
   done
   [[ -z $lbl ]] || opts+=(--label "xyz.tjrb.bana=$lbl")
-  case $net in '' | host | none | container:*) ;; *) opts+=(--network "$net") ;; esac
-  [[ ! -d $cache ]] || c=(-v "$cache:/bana/in/cache:ro")
+  # host and container:* are another's network: Docker's bridge instead. none stays none.
+  case $net in '' | host | container:*) ;; *) opts+=(--network "$net") ;; esac
+  # act's actions in its cache (OWNER-REPO@REF), each read-only, and nothing else of it: never
+  # the rest (other runs' host-mode workspaces, other projects' copies).
+  if [[ -d $cache ]]; then
+    for x in "$cache"/*@*; do
+      [[ -d $x && ! -L $x && $x != *:* ]] || continue
+      c+=(-v "$x:/bana/in/cache/${x##*/}:ro")
+    done
+  fi
   # A container of a run before (bana ci's runs take turns: act.lock).
   "${sysd_docker[@]}" rm -f "$n" </dev/null >/dev/null 2>&1 9>&- || true
   if ! e=$("${sysd_docker[@]}" run -d --rm --name "$n" ${opts[@]+"${opts[@]}"} --platform "$arch" "${sd_run_flags[@]}" \
@@ -414,6 +590,8 @@ sd_up() { # NAME IMAGE ARCH NET PREFIX ACT CACHE [RO-PATH...]
     sd_down "$n"
     return 1
   fi
+  # Its lifeline from now on (sd_life): bash killed while systemd starts takes it down too.
+  [[ -z ${sd_life:-} ]] || sd_lifeline "$n" || true
   # Up: systemd says running (or degraded: a unit failed), once its bus answers.
   w=${BANA_SYSTEMD_WAIT:-30}
   [[ $w =~ ^[0-9]+$ ]] || w=30
@@ -430,7 +608,7 @@ sd_up() { # NAME IMAGE ARCH NET PREFIX ACT CACHE [RO-PATH...]
       sd_down "$n"
       return 1
     fi
-    sleep 0.2
+    sleep 0.2 9>&-
   done
   sd_uid=$(id -u)
   ((sd_uid)) || sd_uid=1001
@@ -536,10 +714,12 @@ sd_int() {
 # warnings, a line a job wrote as act's). JSON: an object, with exactly one jobID, ID, and no
 # key bana (which the daemon's own lines have), no \u escape but those Go writes (no key in
 # disguise), no control character. Text: the lines of ID's names (NAMES, a line each), as a
-# terminal shows them, and the lines that go on one of them. FLAG: made when ID's result came.
+# terminal shows them, and the lines that go on one of them; SD_AS: the name its lines take (a
+# matrix entry's, which act names as the job when it runs that one alone). FLAG: made when ID's
+# result came.
 sd_only() { # MODE ID NAMES FLAG
   SD_NAMES=$3 sd_awk -v mode="$1" -v id="$2" -v flag="$4" -v q='"' '
-    BEGIN { n = split(ENVIRON["SD_NAMES"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]] }
+    BEGIN { n = split(ENVIRON["SD_NAMES"], a, "\n"); for (i = 1; i <= n; i++) if (a[i] != "") want[a[i]]; as = ENVIRON["SD_AS"] }
     function keep() { print; fflush() }
     mode == "json" {
       s = $0
@@ -563,7 +743,10 @@ sd_only() { # MODE ID NAMES FLAG
       if (substr(s, 1, 1) == "[" && (j = index(s, "]"))) {
         nm = substr(s, 2, j - 2); gsub(/^ +| +$/, "", nm)
         on = (nm in want)
-        if (on) { keep(); if (index(s, "🏁  Job ")) { printf "" >flag; close(flag) } }
+        if (on) {
+          if (as != "") { print "[" as substr(s, j); fflush() } else keep()
+          if (index(s, "🏁  Job ")) { printf "" >flag; close(flag) }
+        }
         next
       }
       if (on && s !~ /^Error/) keep()

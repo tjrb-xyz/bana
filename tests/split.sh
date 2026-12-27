@@ -249,7 +249,7 @@ check "steps: the summary of forged lines, by ids and words" same \
 fresh
 mkdir -p .github/workflows "$FAKE_STATE/list"
 cp "$sdfx/ci.yml" .github/workflows/ci.yml
-for j in sd sd2 after gated; do cp "$sdfx/list-$j.txt" "$FAKE_STATE/list/$j"; done
+for j in sd sd2 after gated never; do cp "$sdfx/list-$j.txt" "$FAKE_STATE/list/$j"; done
 git add -A && git -c user.name=t -c user.email=t@t commit -q -m one
 git clone -q --bare . "$T/w/private.git"
 sha=$(git rev-parse HEAD)
@@ -330,16 +330,16 @@ sd_build() { # [NAME=VALUE...]: the build step, the stand-ins set so (BANA_*: th
   sdenv ${e[@]+"${e[@]}"}
   run_step build BANA_TEST_ACT="$T/w/sdact" PATH="$T/w/sdbin:$PATH" DOCKER_HOST=unix:///run/stand-in.sock ${r[@]+"${r[@]}"} >"$T/out" 2>&1 && st=0 || st=$?
 }
-mkdir -p "$T/w/up/artifacts/1/sd-up"
+mkdir -p "$T/w/up/artifacts/1/sd-up" "$d/cache/actions-upload-artifact@v4" "$d/cache/0a1b2c3d/hostexecutor"
 echo up >"$T/w/up/artifacts/1/sd-up/sd-up.zip"
 sd_build FAKE_SYSD_ART="$T/w/up/artifacts"
 check "split runner systemd: the build passes" same "$st:$(cat "$d/out/rc")" "0:0"
-check "split runner systemd: a container each for sd, sd2 (it needs sd) and gated" same "$(inner_jobs)" "sd sd2 gated "
+check "split runner systemd: a container each for sd, sd2's two entries (it needs sd) and gated" same "$(inner_jobs)" "sd sd2 sd2 gated "
 check "split runner systemd: none left" same "$(ls "$FAKE_STATE/ctr" 2>/dev/null)" ""
 check "split runner systemd: named for the build" grep -qx -- 'bana-systemd-wid-7' "$FAKE_STATE/docker.run"
 check "split runner systemd: its mounts: the checkout, act's cache and act, read-only, nothing else" same \
   "$(awk 'p == "-v" { print } { p = $0 }' "$FAKE_STATE/docker.run" | sort -u | tr '\n' ' ')" \
-  "$(printf '%s\n' "$T/w/sdact:/bana/bin/act:ro" "$d/cache:/bana/in/cache:ro" "$d/src:$d/src:ro" | sort | tr '\n' ' ')"
+  "$(printf '%s\n' "$T/w/sdact:/bana/bin/act:ro" "$d/cache/actions-upload-artifact@v4:/bana/in/cache/actions-upload-artifact@v4:ro" "$d/src:$d/src:ro" | sort | tr '\n' ' ')"
 check "split runner systemd: nothing more in docker run (no privilege, socket or host namespace)" sd_nothing_more "$FAKE_STATE/docker.run"
 check "split runner systemd: no label, no network" bash -c "! grep -qx -- '--label\|--network' '$FAKE_STATE/docker.run'"
 check "split runner systemd: the event file, a copy" has "$FAKE_LOG" "docker cp -L $d/event.json bana-systemd-wid-7:$d/event.json"
@@ -350,13 +350,13 @@ check "split runner systemd: the first act's environment as before" same \
   "$(grep -E '^[A-Za-z_][A-Za-z0-9_]*=' "$FAKE_STATE/act.env" | cut -d= -f1 | grep -Evx 'PWD|SHLVL|_|FAKE_.*' | LC_ALL=C sort | tr '\n' ' ')" "DOCKER_HOST HOME PATH RUNNER_TEMP "
 a=" $(head -1 "$FAKE_STATE/act.inner") "
 check "split runner systemd: the inner act: host mode for the Linux and systemd labels, none for the rest, offline" bash -c \
-  "for w in ' -P wid-linux=-self-hosted ' ' -P wid-systemd=-self-hosted ' ' -P ubuntu-latest=-self-hosted ' ' -P wid-macos= ' ' -P ubuntu-20.04= ' ' -j sd --concurrent-jobs 1 ' ' --artifact-server-path /home/runner/.bana/artifacts ' ' --action-cache-path /home/runner/.cache/act ' ' --action-offline-mode '; do [[ '$a' == *\"\$w\"* ]] || { echo \"lacks \$w\" >&2; exit 1; }; done; [[ '$a' != *' --rm '* && '$a' != *'$d/cache'* ]]"
+  "for w in ' -P wid-linux=-self-hosted ' ' -P wid-systemd=-self-hosted ' ' -P ubuntu-latest=-self-hosted ' ' -P wid-macos= ' ' -P ubuntu-20.04= ' ' -j sd --concurrent-jobs 1 ' ' --artifact-server-path /home/runner/.bana/artifacts ' ' --artifact-server-addr 127.0.0.1 --cache-server-addr 127.0.0.1 ' ' --action-cache-path /home/runner/.cache/act ' ' --action-offline-mode '; do [[ '$a' == *\"\$w\"* ]] || { echo \"lacks \$w\" >&2; exit 1; }; done; [[ '$a' != *' --rm '* && '$a' != *'$d/cache'* ]]"
 check "split runner systemd: the first act takes act's cache, for the containers" grep -q -- "--action-cache-path $d/cache " <(grep '^act workflow_dispatch' "$FAKE_LOG" | grep -v bana-systemd-probe)
 check "split runner systemd: act.jsonl: bana's next line for sd" has "$d/out/act.jsonl" '"jobID":"sd","matrix":{},"msg":"bana: next, in a systemd container"'
 check "split runner systemd: act.jsonl: after is not run, and why" has "$d/out/act.jsonl" '"jobID":"after","matrix":{},"msg":"bana: not run here: needs sd, a systemd job"'
 check "split runner systemd: act.jsonl: sd's result once, plan's once" same \
   "$(grep -c '"jobID":"sd","jobResult":"success"' "$d/out/act.jsonl") $(grep -c '"jobID":"plan","jobResult":"success"' "$d/out/act.jsonl")" "1 1"
-check "split runner systemd: all the containers' act said, in out/systemd.log" same "$(grep -c '"jobID":"plan","jobResult":"success"' "$d/out/systemd.log")" 3
+check "split runner systemd: all the containers' act said, in out/systemd.log" same "$(grep -c '"jobID":"plan","jobResult":"success"' "$d/out/systemd.log")" 4
 check "split runner systemd: the console: sd, by its id" grep -qx 'sd: ok' "$T/out"
 check "split runner systemd: the console: plan once" same "$(grep -cx 'plan: ok' "$T/out")" 1
 check "split runner systemd: nothing of bana's lines in public" lacks "$T/out" "bana: "

@@ -592,6 +592,22 @@ check "view: and its errors" has "$T/view" "bana fails"
 check "view: act's errors" has "$T/view" "Error: workflow is not valid"
 check "view: not other lines" lacks "$T/view" "apt-get"
 check "view: no job ran" same "$(tail -1 "$T/view")" "no job ran · act's output: "
+# A step's time as Go writes a duration: over a minute (1m23.4s) and an hour (1h2m3.5s) too.
+for d in 7.00058ms 2.5s 1m23.456789s 1h2m3.5s 512.3µs; do
+  printf '%s\n' '[ci/rust] ⭐ Run Main x' "[ci/rust]   ❌  Failure - Main cargo test --workspace [$d]" '[ci/rust] 🏁  Job failed' |
+    awk -v list=/dev/null -v table=/dev/null -v logfile=L -f "$here/../lib/view.awk" >"$T/view"
+  check "view: a failed step's name without its time ($d)" grep -qx '✗ rust: cargo test --workspace' "$T/view"
+done
+# A job bana said was next that never started (its if:, in its systemd container, was false):
+# skipped and counted, also with -j.
+for o in '' sd; do
+  printf '%s\n' '[ci/notgo] bana: next, in a systemd container' '[ci/sd] bana: next, in a systemd container' \
+    '[ci/plan] ⭐ Run Main x' '[ci/plan] 🏁  Job succeeded' '[ci/sd] ⭐ Run Main x' '[ci/sd] 🏁  Job succeeded' |
+    awk -v list=/dev/null -v table=/dev/null -v only="$o" -v logfile=L -f "$here/../lib/view.awk" >"$T/view"
+  check "view: a job bana said was next and never started is skipped${o:+ (-j $o)}" has "$T/view" \
+    "– notgo: skipped (its if: was false, or a job it needs did not pass)"
+  check "view: and counted${o:+ (-j $o)}" same "$(tail -1 "$T/view")" "2 passed, 1 skipped · act's output: L"
+done
 
 # ---- jobs that need systemd: lib/systemd.sh, on stand-ins (tests/systemd.sh: on real Docker) ----
 # act's answers, recorded from act 0.2.89 (tests/fixtures/systemd): plan runs on wid-linux; sd
@@ -618,10 +634,11 @@ sdx() { # SCRIPT
 }
 sd_world() {
   fresh
-  mkdir -p .github/workflows "$FAKE_STATE/fx" "$FAKE_STATE/list" "$FAKE_STATE/cache/actions-checkout@v4" "$FAKE_STATE/art/1/plan-up"
+  mkdir -p .github/workflows "$FAKE_STATE/fx" "$FAKE_STATE/list" "$FAKE_STATE/cache/actions-checkout@v4" "$FAKE_STATE/art/1/plan-up" \
+    "$FAKE_STATE/cache/0a1b2c3d/hostexecutor"
   cp "$sdfx/ci.yml" .github/workflows/ci.yml
   cp "$sdfx"/* "$FAKE_STATE/fx/"
-  for j in sd sd2 after gated; do cp "$sdfx/list-$j.txt" "$FAKE_STATE/list/$j"; done
+  for j in sd sd2 after gated never; do cp "$sdfx/list-$j.txt" "$FAKE_STATE/list/$j"; done
   printf '#!/bin/sh\n' >"$FAKE_STATE/act-linux"
   chmod +x "$FAKE_STATE/act-linux"
   echo old >"$FAKE_STATE/art/1/plan-up/f"
@@ -640,19 +657,20 @@ sdx "$sd_up_here" >"$T/out" 2>&1 && st=0 || st=$?
 check "systemd: a container comes up" same "$st $(cat "$T/out")" "0 "
 printf '%s\n' run -d --rm --name bana-systemd-wid --network bridge --platform linux/arm64 --cgroupns=private \
   --security-opt writable-cgroups=true --tmpfs /run --tmpfs /run/lock --stop-signal SIGRTMIN+3 -e container=docker \
-  --entrypoint /sbin/init -v "$FAKE_STATE/act-linux:/bana/bin/act:ro" -v "$FAKE_STATE/cache:/bana/in/cache:ro" \
+  --entrypoint /sbin/init -v "$FAKE_STATE/act-linux:/bana/bin/act:ro" -v "$FAKE_STATE/cache/actions-checkout@v4:/bana/in/cache/actions-checkout@v4:ro" \
   -v "$PWD:$PWD:ro" img systemd.mask=docker.service systemd.mask=docker.socket systemd.mask=containerd.service \
   systemd.mask=ssh.socket systemd.mask=ssh.service systemd.mask=apt-daily.timer systemd.mask=apt-daily-upgrade.timer \
   systemd.mask=motd-news.timer systemd.mask=dpkg-db-backup.timer systemd.mask=e2scrub_all.timer \
   systemd.mask=fstrim.timer ---- >"$T/sd-want"
 check "systemd: docker run is exactly the recipe" same "$(cat "$FAKE_STATE/docker.run")" "$(cat "$T/sd-want")"
+check "systemd: act's cache: its actions alone, never another run's host-mode workspace" lacks "$FAKE_STATE/docker.run" "0a1b2c3d"
 check "systemd: the recipe, on one line of lib/systemd.sh" same "$(grep '^sd_run_flags=(' "$here/../lib/systemd.sh")" \
   "sd_run_flags=(--cgroupns=private --security-opt writable-cgroups=true --tmpfs /run --tmpfs /run/lock --stop-signal SIGRTMIN+3 -e container=docker --entrypoint /sbin/init)"
 check "systemd: nothing more (no privilege, socket, device, host namespace or writable mount)" sd_nothing_more "$FAKE_STATE/docker.run"
 # What bana split's lint will hold its part of lib/systemd.sh to (bana.yml carries it).
 awk '/^# ---- systemd: /, /^# ---- end of systemd/' "$here/../lib/systemd.sh" >"$T/sd-part"
 check "systemd: its part says none of those (the recipe's line aside), nor \${{, uses: or a cache key" same \
-  "$(grep -v '^sd_run_flags=(' "$T/sd-part" | grep -E -- '--privileged|--cap-add|docker\.sock([^e]|$)|--pid|--ipc|--uts|--userns|--device|--volumes-from|--network[ =]host|--net=host|--cgroupns|--security-opt|unconfined|\$\{\{|^ *(- )?uses: |^ *(- )?[a-z-]*cache[a-z-]*:' || true)" ""
+  "$(grep -v '^sd_run_flags=(' "$T/sd-part" | grep -E -- '--privileged|--cap-add|docker\.sock([^e]|$)|--pid|--ipc|--uts|--userns|--device|--volumes-from|--net([ =]|$)|--network[ =]+["'"'"']?(host|container)|--cgroupns|--security-opt|unconfined|\$\{\{|^ *(- )?uses: |^ *(- )?[a-z-]*cache[a-z-]*:' || true)" ""
 check "systemd: a mount is read-only, and sd_ro the one same-path mount" same \
   "$(grep -o -- '-v "[^"]*"' "$T/sd-part" | grep -cv ':ro"$') $(grep -c 'sd_mounts+=(' "$T/sd-part") $(grep -c '^  sd_mounts+=(-v "$1:$1:ro")$' "$T/sd-part")" "0 1 1"
 check "systemd: a leftover removed by name first" awk '/^docker rm -f bana-systemd-wid$/ && !r { rm = NR } /^docker run / && !r { r = NR } END { exit !(rm && rm < r) }' "$FAKE_LOG"
@@ -664,6 +682,15 @@ tr '\n' ' ' <"$FAKE_STATE/docker.run" >"$T/out"
 check "systemd: a label only when given (the daemon's)" has "$T/out" "--label xyz.tjrb.bana=wid --platform linux/amd64 "
 check "systemd: act.network host is not the container's: Docker's bridge" lacks "$T/out" "--network"
 check "systemd: no cache, no mount for it" lacks "$T/out" "/bana/in/cache"
+for net in container:other none; do
+  rm -f "$FAKE_STATE/docker.run"
+  sdx 'sd_up "$sd_name" img linux/amd64 '"$net"' "" "$sd_bin" "" "$PWD"'
+  tr '\n' ' ' <"$FAKE_STATE/docker.run" >"$T/out"
+  case $net in
+  none) check "systemd: act.network none: none for the container too (not Docker's bridge)" has "$T/out" "--network none " ;;
+  *) check "systemd: act.network $net is not the container's: Docker's bridge" lacks "$T/out" "--network" ;;
+  esac
+done
 FAKE_UID=0 sdx "$sd_up_here"' && echo "$sd_uid"' >"$T/out"
 check "systemd: as root here, runner is 1001 (as on GitHub's runners)" same "$(cat "$T/out") $(head -1 "$FAKE_STATE/ctr/bana-systemd-wid/setup")" "1001 1001"
 check "systemd: the checkout, for runner to read" same "$(sed -n 2p "$FAKE_STATE/ctr/bana-systemd-wid/setup")" "$PWD"
@@ -738,6 +765,19 @@ for i in $(seq 60); do [[ -e $FAKE_STATE/ctr/bana-systemd-wid ]] || break; sleep
 check "sd_lifeline: bash killed, the container powers off" same "$(grep -c 'bana-systemd-wid powered off' "$FAKE_LOG") $([[ -e $FAKE_STATE/ctr/bana-systemd-wid ]] && echo there)" "1 "
 sdx "$sd_up_here"'; sd_lifeline "$sd_name"; sd_down "$sd_name"; sleep 0.3; echo "${sd_life_pid:-none}"' >"$T/out"
 check "sd_down: the lifeline closed, the container gone" same "$(cat "$T/out") $([[ -e $FAKE_STATE/ctr/bana-systemd-wid ]] && echo there)" "none "
+# sd_up ties the lifeline as soon as the container runs: bash killed while systemd starts (its
+# wait) takes the container too.
+sd_world
+FAKE_SYSD_STATE=starting BANA_SYSTEMD_WAIT=30 sdx 'echo $$ >"$FAKE_STATE/sd.pid"; sd_life=1; '"$sd_up_here" >/dev/null 2>&1 &
+p=$!
+for i in $(seq 100); do grep -q '^docker exec -i bana-systemd-wid ' "$FAKE_LOG" && break; sleep 0.05; done
+sleep 0.3
+kill -KILL "$(cat "$FAKE_STATE/sd.pid")"
+wait "$p" 2>/dev/null || true
+for i in $(seq 100); do [[ -e $FAKE_STATE/ctr/bana-systemd-wid ]] || break; sleep 0.05; done
+check "sd_up: bash killed as systemd starts, the container powers off" same \
+  "$(grep -c 'bana-systemd-wid powered off' "$FAKE_LOG") $([[ -e $FAKE_STATE/ctr/bana-systemd-wid ]] && echo there)" "1 "
+docker rm -f bana-systemd-wid >/dev/null 2>&1 || true
 
 # act_linux: act, pinned, for the container's CPU.
 sd_world
@@ -835,10 +875,22 @@ rm -f "$T/sd-fifo"
 # sd_inner: act's arguments in the container.
 sdx 'sd_args=(workflow_dispatch -C /r -P wid-linux=img -P Wid-MacOS=-self-hosted -Pold=catthehacker/ubuntu:act-20.04
     --platform=skipme= -j after --job=x "--container-options=--label x=y" --container-options "--label z" --network bridge
-    --network=host --artifact-server-path a --artifact-server-path=b --action-cache-path c --rm --rm=true --json -P wid-linux=)
+    --network=host --artifact-server-path a --artifact-server-path=b --action-cache-path c --rm --rm=true --json -P wid-linux=
+    --artifact-server-addr 10.0.0.1 --cache-server-addr=10.0.0.1 --matrix os:x)
   sd_inner sd; printf "%s\n" "${sd_in[@]}"' >"$T/out"
-check "sd_inner: images, systemd and linux labels in host mode, a Mac's and skips nowhere; its own job, server and cache" \
-  same "$(tr '\n' ' ' <"$T/out")" "workflow_dispatch -C /r --json -P wid-linux= -P wid-macos= -P old=-self-hosted -P skipme= -P wid-systemd=-self-hosted -j sd --concurrent-jobs 1 --artifact-server-path /home/runner/.bana/artifacts --action-cache-path /home/runner/.cache/act "
+check "sd_inner: images, systemd and linux labels in host mode, a Mac's and skips nowhere; its own job, servers and cache" \
+  same "$(tr '\n' ' ' <"$T/out")" "workflow_dispatch -C /r --json --matrix os:x -P wid-linux= -P wid-macos= -P old=-self-hosted -P skipme= -P wid-systemd=-self-hosted -j sd --concurrent-jobs 1 --artifact-server-path /home/runner/.bana/artifacts --artifact-server-addr 127.0.0.1 --cache-server-addr 127.0.0.1 --action-cache-path /home/runner/.cache/act "
+sdx 'sd_args=(workflow_dispatch --matrix os:x --matrix=n:3 -P wid-systemd=); sd_inner sd "$(printf "n:1\nv:a:b c")"; printf "%s\n" "${sd_in[@]}"' >"$T/out"
+check "sd_inner: an entry's own --matrix values, for the run's" same "$(tr '\n' '|' <"$T/out")" \
+  "workflow_dispatch|--matrix|n:1|--matrix|v:a:b c|-P|wid-systemd=-self-hosted|-j|sd|--concurrent-jobs|1|--artifact-server-path|/home/runner/.bana/artifacts|--artifact-server-addr|127.0.0.1|--cache-server-addr|127.0.0.1|--action-cache-path|/home/runner/.cache/act|"
+# sd_pick: an entry's values as act's --matrix takes them, or none it cannot pick.
+for c in '{}|' '{"n":1}|n:1|' '{"os":"ubuntu-24.04","n":-2,"x":true}|os:ubuntu-24.04|n:-2|x:true|' '{"v":"a:b c"}|v:a:b c|'; do
+  check "sd_pick: ${c%%|*}" same "$(M=${c%%|*} sdx 'sd_pick "$(printf "sd\tci/sd-1\t%s\t1" "$M")" | tr "\n" "|"' 2>&1)" "${c#*|}"
+done
+for c in '{"n":1.5}' '{"n":null}' '{"o":{"a":1}}' '{"l":[1]}' '{"s":"a\u003cb"}' '{"a:b":1}' '{"n":1' 'x'; do
+  M=$c sdx 'sd_pick "$(printf "sd\tci/sd-1\t%s\t1" "$M")" >/dev/null' && st=0 || st=$?
+  check "sd_pick: cannot pick $c" same "$st" 1
+done
 sdx 'sd_args=(x -e "$PWD/.github/bana.conf" --secret-file="$FAKE_STATE/act-linux" --var-file /dev/null --env-file rel --input-file "$FAKE_STATE/none"); sd_files' >"$T/out"
 check "sd_files: the files act reads, as they are here" same "$(tr '\n' ' ' <"$T/out")" "$PWD/.github/bana.conf $FAKE_STATE/act-linux "
 
@@ -859,16 +911,28 @@ check "sd_after: JSON lines" json_lines <"$T/out"
 check "sd_after: a dependent says it needs sd" has "$T/out" '"job":"ci/after","jobID":"after","matrix":{},"msg":"bana: not run here: needs sd, a systemd job"'
 check "sd_after: a systemd job the probe missed (an if: on a need's output) runs too, from act's skip" has "$T/out" \
   '"job":"ci/gated","jobID":"gated","matrix":{},"msg":"bana: next, in a systemd container"'
-check "sd_after: one container a systemd job, in turn: sd, sd2 (it needs sd), gated" same \
-  "$(awk '{ for (i = 1; i < NF; i++) if ($i == "-j") printf "%s ", $(i + 1) }' "$FAKE_STATE/act.inner")" "sd sd2 gated "
-check "sd_after: three containers, each fresh" same "$(grep -c '^docker rm -f bana-systemd-wid$' "$FAKE_LOG") $(grep -c '^----$' "$FAKE_STATE/docker.run")" "6 3"
+check "sd_after: one container a systemd job's entry, in turn: sd, sd2's two (it needs sd), gated" same \
+  "$(awk '{ for (i = 1; i < NF; i++) if ($i == "-j") printf "%s ", $(i + 1) }' "$FAKE_STATE/act.inner")" "sd sd2 sd2 gated "
+check "sd_after: four containers, each fresh" same "$(grep -c '^docker rm -f bana-systemd-wid$' "$FAKE_LOG") $(grep -c '^----$' "$FAKE_STATE/docker.run")" "8 4"
+check "sd_after: each of sd2's entries alone, act's --matrix picking it" same \
+  "$(grep -- '-j sd2 ' "$FAKE_STATE/act.inner" | grep -o -- '--matrix n:[0-9]*' | tr '\n' ' ')" "--matrix n:1 --matrix n:2 "
 check "sd_after: none left" same "$(docker ps)" ""
 check "sd_after: sd's act: the run's arguments, its labels in host mode, its job, server and cache" same "$(head -1 "$FAKE_STATE/act.inner")" \
-  "workflow_dispatch -C $PWD -W $PWD/.github/workflows/ci.yml --json -P wid-linux=-self-hosted -P wid-systemd=-self-hosted -j sd --concurrent-jobs 1 --artifact-server-path /home/runner/.bana/artifacts --action-cache-path /home/runner/.cache/act"
+  "workflow_dispatch -C $PWD -W $PWD/.github/workflows/ci.yml --json -P wid-linux=-self-hosted -P wid-systemd=-self-hosted -j sd --concurrent-jobs 1 --artifact-server-path /home/runner/.bana/artifacts --artifact-server-addr 127.0.0.1 --cache-server-addr 127.0.0.1 --action-cache-path /home/runner/.cache/act"
 check "sd_after: sd's own lines, once each" same "$(grep -c '"jobID":"sd",' "$T/out")" "$(($(grep -c '"jobID":"sd"' "$sdfx/inner-sd.jsonl") + 1))"
 check "sd_after: plan's, run again inside, not" lacks "$T/out" '"jobID":"plan"'
-check "sd_after: all of it in sd_log" same "$(grep -c '"jobID":"plan"' "$FAKE_STATE/systemd.log")" "$((3 * $(grep -c '"jobID":"plan"' "$sdfx/inner-sd.jsonl")))"
+check "sd_after: all of it in sd_log" same "$(grep -c '"jobID":"plan"' "$FAKE_STATE/systemd.log")" "$((4 * $(grep -c '"jobID":"plan"' "$sdfx/inner-sd.jsonl")))"
 check "sd_after: the probe's entries, and gated's" same "$(cut -f1,4 "$FAKE_STATE/probe" | tr '\t\n' ': ')" "plan:0 sd:1 sd2:1 sd2:1 after:0 gated:1 "
+# A linked worktree's checkout: the repository's git directory goes in too, read-only.
+sd_world
+git worktree add -q --detach "$T/w/wt"
+gd=$(git rev-parse --path-format=absolute --git-common-dir)
+(cd "$T/w/wt" && FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$sdfx/first.jsonl") && st=0 || st=$?
+check "systemd: a worktree's run mounts its repository's git directory, read-only" same \
+  "$st $(awk -v w="$gd:$gd:ro" 'p == "-v" && $0 == w { n++ } { p = $0 } END { print n + 0 }' "$FAKE_STATE/docker.run")" "0 4"
+check "systemd: and the worktree's checkout" same "$(grep -c "^$T/w/wt:$T/w/wt:ro$" "$FAKE_STATE/docker.run")" 4
+check "systemd: a plain checkout has no other git directory" same "$(sdx sd_gitdir)" ""
+git worktree remove --force "$T/w/wt"
 # In text: names, as act's text has them, through act -l.
 sd_world
 FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") sd_run text "$sdfx/first.txt" && st=0 || st=$?
@@ -878,20 +942,79 @@ check "sd_after (text): a dependent says it needs sd" has "$T/out" "[ci/after] b
 check "sd_after (text): gated, found by its name" has "$T/out" "[ci/gated] bana: next, in a systemd container"
 check "sd_after (text): sd's lines" same "$(grep -c '^\[ci/sd  \]' "$T/out")" "$(grep -c '^\[ci/sd  \]' "$sdfx/inner-sd.txt")"
 check "sd_after (text): not plan's" lacks "$T/out" "[ci/plan]"
-check "sd_after (text): one container each" same "$(grep -c '^----$' "$FAKE_STATE/docker.run")" 3
+check "sd_after (text): one container each" same "$(grep -c '^----$' "$FAKE_STATE/docker.run")" 4
+# A matrix entry alone: act names it as the job ([ci/sd2]), and its lines take the entry's name.
+sd_world
+FAKE_ACT_OUT_SYSD=$(printf '%s\n' '[ci/plan] ⭐ Run Main x' '[ci/sd2 ] ⭐ Run Main echo sd2' '[ci/sd2 ]   | sd2 running' \
+  '[ci/sd2 ]   ✅  Success - Main echo sd2 [5.1ms]' '[ci/sd2 ] 🏁  Job succeeded') sd_run text "$sdfx/first.txt" && st=0 || st=$?
+check "sd_after (text): each entry's lines under its own name" same "$st $(grep -c '^\[ci/sd2-1\] ' "$T/out") $(grep -c '^\[ci/sd2-2\] ' "$T/out")" "0 5 5"
+check "sd_after (text): not the job's" lacks "$T/out" "[ci/sd2 ]"
+check "sd_after (text): each entry's end" same "$(grep -c '^\[ci/sd2-[12]\] 🏁  Job succeeded$' "$T/out")" 2
+# A matrix bana cannot pick apart (an object's value): its entries in one container, as act runs them.
+sd_world
+sed 's/"matrix":{"n":\([12]\)}/"matrix":{"n":{"v":\1}}/' "$FAKE_STATE/fx/probe.jsonl" >"$FAKE_STATE/fx/p2" && mv "$FAKE_STATE/fx/p2" "$FAKE_STATE/fx/probe.jsonl"
+FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$sdfx/first.jsonl" && st=0 || st=$?
+check "sd_after: a matrix bana cannot pick apart runs whole, in one container" same "$st $(inner_jobs) $(grep -c -- '--matrix' "$FAKE_STATE/act.inner")" "0 sd sd2 gated  0"
+# Behind a job the probe missed (gated: an if: on plan's output), jobs neither act nor the probe
+# placed: a systemd one (gated2) runs in a container too, after gated; a Linux one (lin2) is not
+# run here; one whose runs-on names both kinds (both) is not run here either.
+sd_world
+cat >>.github/workflows/ci.yml <<'YML'
+  gated2:
+    needs: gated
+    runs-on: ${{ fromJSON(vars.WID_RUNNER_SYSTEMD || '["self-hosted","wid-systemd"]') }}
+    steps:
+      - run: echo gated2
+  lin2:
+    needs: gated
+    runs-on: [self-hosted, wid-linux]
+    steps:
+      - run: echo lin2
+  both:
+    needs: gated
+    runs-on: ${{ inputs.x && 'wid-systemd' || 'wid-linux' }}
+    steps:
+      - run: echo both
+YML
+printf '%s\n' "2      gated2  gated2    ci             ci.yml         workflow_dispatch" "2      lin2    lin2      ci             ci.yml         workflow_dispatch" \
+  "2      both    both      ci             ci.yml         workflow_dispatch" >>"$FAKE_STATE/fx/list.txt"
+for j in gated2 lin2 both; do { cat "$sdfx/list-gated.txt"; echo "2      $j  $j    ci             ci.yml         workflow_dispatch"; } >"$FAKE_STATE/list/$j"; done
+FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$sdfx/first.jsonl" && st=0 || st=$?
+check "sd_after: behind gated: passes" same "$st $(cat "$T/err")" "0 "
+check "sd_after: behind gated: a systemd job runs in a container of its own, after gated" same "$(inner_jobs)" "sd sd2 sd2 gated gated2 "
+check "sd_after: behind gated: bana says it is next" has "$T/out" '"job":"ci/gated2","jobID":"gated2","matrix":{},"msg":"bana: next, in a systemd container"'
+check "sd_after: behind gated: a Linux job is not run here" has "$T/out" '"job":"ci/lin2","jobID":"lin2","matrix":{},"msg":"bana: not run here: needs gated, a systemd job"'
+check "sd_after: behind gated: nor one whose runs-on names both" has "$T/out" '"jobID":"both","matrix":{},"msg":"bana: not run here: needs gated, a systemd job"'
+check "sd_after: behind gated: after is said once" same "$(grep -c '"jobID":"after".*bana: not run here' "$T/out")" 1
+check "sd_after: behind gated: JSON lines" json_lines <"$T/out"
+# The same in text.
+FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") sd_run text "$sdfx/first.txt" && st=0 || st=$?
+check "sd_after (text): behind gated: gated2 runs, lin2 is not run here" same \
+  "$st $(grep -c '^\[ci/gated2\] bana: next, in a systemd container$' "$T/out") $(grep -c '^\[ci/lin2\] bana: not run here: needs gated, a systemd job$' "$T/out")" "0 1 1"
+# A need act skips in the container for want of a place there (a job of this machine's own, as
+# a Mac's runs in act's host mode): the systemd job is not run here, and says why.
+sd_world
+# shellcheck disable=SC2016 # act's backquotes
+FAKE_ACT_OUT_SYSD='{"dryrun":false,"job":"ci/plan","jobID":"plan","level":"info","matrix":{},"msg":"🚧  Skipping unsupported platform -- Try running with `-P wid-macos=...`","time":"2026-10-02T17:19:05Z"}' \
+  sd_run json "$sdfx/first.jsonl" && st=0 || st=$?
+check "sd_after: a need with no place in the container: passes" same "$st" 0
+check "sd_after: and says why the job is not run here" has "$T/out" \
+  '"job":"ci/sd   ","jobID":"sd","matrix":{},"msg":"bana: not run here: needs plan, which runs on this machine itself, not in a container"'
+check "sd_after: and sd2, which needs it, is not run here either, without a container" same \
+  "$(grep -c '"jobID":"sd2".*"msg":"bana: not run here: needs sd, which is not run here"' "$T/out") $(inner_jobs)" "2 sd gated "
 # [self-hosted, wid-systemd]: act's skip names both labels; sd is still no need placed nowhere.
 sd_world
 awk '{ print } /"jobID":"sd".*-P wid-systemd=/ { sub(/-P wid-systemd=/, "-P self-hosted="); print }' "$sdfx/first.jsonl" >"$T/sd-first"
 FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$T/sd-first" && st=0 || st=$?
-check "sd_after: a systemd job's self-hosted label too: sd2, which needs it, still runs" same "$st $(inner_jobs)" "0 sd sd2 gated "
+check "sd_after: a systemd job's self-hosted label too: sd2, which needs it, still runs" same "$st $(inner_jobs)" "0 sd sd2 sd2 gated "
 check "sd_after: and is not called a need not run here" lacks "$T/out" "which is not run here"
 # A need failed in act's run: act skipped sd and said nothing of it; no container starts.
 sd_world
 grep -v 'Skipping' "$sdfx/first.jsonl" | sed 's/"jobResult":"success"/"jobResult":"failure"/' >"$T/sd-first"
 sd_run json "$T/sd-first" && st=0 || st=$?
 check "sd_after: a need that failed in the first act starts no container" same "$st $(cat "$FAKE_STATE/docker.run" 2>/dev/null)" "0 "
-check "sd_after: and says so" has "$T/out" '"jobID":"sd","matrix":{},"msg":"bana: not run here: needs plan, which failed"'
-check "sd_after: for each entry of sd2 too" same "$(grep -c '"jobID":"sd2".*"msg":"bana: not run here: needs plan, which failed"' "$T/out")" 2
+check "sd_after: and says nothing more of it, nor of sd2 (skipped, as act skips a job whose need failed)" same \
+  "$(grep -c '"jobID":"sd2*",.*"msg":"bana: not run here' "$T/out")" 0
 check "sd_after: after still needs sd" has "$T/out" '"jobID":"after","matrix":{},"msg":"bana: not run here: needs sd, a systemd job"'
 # A need not run here (a Mac's job on Linux): no container.
 sd_world
@@ -914,7 +1037,8 @@ check "sd_after: the inner act failing without sd's result fails the run, with a
 check "sd_after: gives the not-run line" has "$T/out" \
   "\"jobID\":\"sd\",\"matrix\":{},\"msg\":\"bana: not run here: a job it needs failed in its systemd container (its output: $FAKE_STATE/systemd.log)\""
 check "sd_after: and a red Error" has "$T/err" $'\033[31mError: systemd job sd did not run: Job \'plan\' failed\033[0m'
-check "sd_after: sd2 then needs sd, which failed" has "$T/out" '"jobID":"sd2","matrix":{"n":1},"msg":"bana: not run here: needs sd, which failed"'
+check "sd_after: sd2, which needs sd, then starts no container, and is skipped" same \
+  "$(inner_jobs) $(grep -c '"jobID":"sd2",.*"msg":"bana: not run here' "$T/out")" "sd gated  0"
 check "sd_after: gated still runs (its own container)" same "$(grep -c '^----$' "$FAKE_STATE/docker.run")" 2
 # A container that does not start: the same pair, and why.
 sd_world
@@ -979,7 +1103,7 @@ sd_world
 FAKE_SYSD_TAR=$T/sd-bad.tar FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") sd_run json "$sdfx/first.jsonl" && st=0 || st=$?
 check "sd_after: refused uploads fail the run, and say why" same "$st $(grep -c 'its uploads were refused: a path out of its uploads' "$T/err")" "1 2"
 check "sd_after: sd's act passed: not called a need's failure" lacks "$T/out" '"jobID":"sd","matrix":{},"msg":"bana: not run here: a job it needs'
-check "sd_after: sd2 then needs sd, which failed" has "$T/out" '"jobID":"sd2","matrix":{"n":2},"msg":"bana: not run here: needs sd, which failed"'
+check "sd_after: sd2, which needs sd, then starts no container" same "$(inner_jobs)" "sd gated "
 
 # ---- bana ci: jobs that need systemd, run after act, each in a systemd container (stand-ins) ----
 # The same recordings: act's first run (FAKE_ACT_OUT), the probe (FAKE_ACT_PROBE), act -l, and the
@@ -1007,21 +1131,23 @@ check "ci systemd: one dry run, the probe" same "$(wc -l <"$FAKE_STATE/act.probe
 check "ci systemd: act's first run skips them (no place for wid-systemd)" grep -q -- "-P wid-systemd= .*--action-offline-mode$" "$FAKE_LOG"
 check "ci systemd: bana's next lines, before act's first line" \
   awk '/^\[ci\/sd *\] bana: next, in a systemd container$/ && !n { n = NR } /^\[ci\/plan *\]/ && !p { p = NR } END { exit !(n && p && n < p) }' "$ci/last.log"
-check "ci systemd: then a container act for each: sd, sd2 (it needs sd), gated" same "$(inner_jobs)" "sd sd2 gated "
+check "ci systemd: then a container act for each: sd, sd2's two entries (it needs sd), gated" same "$(inner_jobs)" "sd sd2 sd2 gated "
 check "ci systemd: sd2 is no dependent" lacks "$ci/last.log" "[ci/sd2-1] bana: not run here"
 check "ci systemd: after, which needs sd, is" has "$ci/last.log" "[ci/after] bana: not run here: needs sd, a systemd job"
 check "ci systemd: plan's lines once" same "$(grep -c '^\[ci/plan \] 🏁  Job succeeded' "$ci/last.log")" 1
 check "ci systemd: sd's lines from its container" has "$ci/last.log" "$(grep '^\[ci/sd  \] 🏁' "$sdfx/inner-sd.txt")"
-check "ci systemd: all its act said in last.systemd.log" same "$(grep -c '^\[ci/plan *\] 🏁  Job succeeded' "$ci/last.systemd.log")" 3
+check "ci systemd: all its act said in last.systemd.log" same "$(grep -c '^\[ci/plan *\] 🏁  Job succeeded' "$ci/last.systemd.log")" 4
 check "ci systemd: the view says sd is next" has "$T/out" "→ sd: next, in a systemd container"
-check "ci systemd: and its end, counted" bash -c "grep -qx '✓ sd' '$T/out' && grep -q '^2 passed, 1 skipped, 1 not run here · ' '$T/out'"
+# (Each container's act says sd's lines here: sd2's entries and gated, said to be next, never start.)
+check "ci systemd: and its end, counted" bash -c "grep -qx '✓ sd' '$T/out' && grep -q '^2 passed, 4 skipped, 1 not run here · ' '$T/out'"
+check "ci systemd: a job said to be next that never started is skipped" has "$T/out" "– sd2-1: skipped (its if: was false, or a job it needs did not pass)"
 check "ci systemd: and why after is not run here" has "$T/out" "– after: not run here (needs sd, a systemd job)"
 tr '\n' ' ' <"$FAKE_STATE/docker.run" >"$T/sd-run"
 check "ci systemd: by hand, no label" lacks "$T/sd-run" "--label"
 check "ci systemd: named for the project" has "$T/sd-run" "--name bana-systemd-wid "
 check "ci systemd: mounts: the Linux act, act's cache and the checkout, read-only, nothing else" same \
   "$(awk 'p == "-v" { print } { p = $0 }' "$FAKE_STATE/docker.run" | sort -u | tr '\n' ' ')" \
-  "$(printf '%s\n' "$FAKE_STATE/act-linux:/bana/bin/act:ro" "$HOME/.cache/act:/bana/in/cache:ro" "$(pwd -P):$(pwd -P):ro" | sort | tr '\n' ' ')" # bana ci mounts the checkout as pwd -P names it (/private/var on a Mac)
+  "$(printf '%s\n' "$FAKE_STATE/act-linux:/bana/bin/act:ro" "$HOME/.cache/act/actions-checkout@v4:/bana/in/cache/actions-checkout@v4:ro" "$(pwd -P):$(pwd -P):ro" | sort | tr '\n' ' ')" # bana ci mounts the checkout as pwd -P names it (/private/var on a Mac)
 check "ci systemd: nothing more in docker run" sd_nothing_more "$FAKE_STATE/docker.run"
 a=" $(head -1 "$FAKE_STATE/act.inner") "
 check "ci systemd: the inner -P: systemd, linux and image labels host mode; Mac's and skips none" bash -c \
@@ -1030,6 +1156,11 @@ check "ci systemd: no container left" same "$(ls "$FAKE_STATE/ctr" 2>/dev/null)"
 check "ci systemd: each went while bana ci held the lock" same "$(sort -u "$FAKE_STATE/docker.rm")" "held"
 check "ci systemd: the lock is gone after" test ! -e "$HOME/.bana/act.lock"
 check "ci systemd: no temp file left" same "$(ls -A "$T/w/tmp")" ""
+# The run's network is host: each systemd container is on Docker's bridge, and bana says so.
+rm -f "$FAKE_STATE/docker.run"
+FAKE_ACT_OUT=$(cat "$sdfx/first.txt") FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") sdci bash "$bana" ci -- --network host >"$T/out" 2>&1 || true
+check "ci systemd: network host: says the systemd containers' differs" has "$T/out" "jobs that need systemd: on Docker's bridge, not network host"
+check "ci systemd: network host: not given to a container" same "$(grep -c -- '^--network$' "$FAKE_STATE/docker.run")" 0
 # The first failure's status, either way round.
 rm -f "$FAKE_STATE/act.inner"
 FAKE_ACT_EXIT=2 FAKE_ACT_EXIT_SYSD=3 FAKE_ACT_OUT=$(cat "$sdfx/first.txt") FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") \
@@ -1125,13 +1256,13 @@ check "daemon ci systemd: labelled with the daemon's prefix, not bana.conf's" ha
 check "daemon ci systemd: and named for it" has "$FAKE_STATE/docker.run" "bana-systemd-other"
 check "daemon ci systemd: mounts: the Linux act, the daemon's act cache and the checkout, nothing else" same \
   "$(awk 'p == "-v" { print } { p = $0 }' "$FAKE_STATE/docker.run" | sort -u | tr '\n' ' ')" \
-  "$(printf '%s\n' "$FAKE_STATE/act-linux:/bana/bin/act:ro" "$T/w/cache:/bana/in/cache:ro" "$(cd "$src" && pwd -P):$(cd "$src" && pwd -P):ro" | sort | tr '\n' ' ')"
+  "$(printf '%s\n' "$FAKE_STATE/act-linux:/bana/bin/act:ro" "$T/w/cache/actions-checkout@v4:/bana/in/cache/actions-checkout@v4:ro" "$(cd "$src" && pwd -P):$(cd "$src" && pwd -P):ro" | sort | tr '\n' ' ')"
 check "daemon ci systemd: the event, secrets and vars go in as copies" same \
   "$(grep -o 'docker cp -L [^ ]*' "$FAKE_LOG" | sort -u | sed 's/^docker cp -L //' | tr '\n' ' ')" "$(printf '%s\n' "$(cd "$T/w/build" && pwd -P)/event.json" "$(cd "$T/w/build" && pwd -P)/secrets" "$T/w/vars" | sort | tr '\n' ' ')"
 check "daemon ci systemd: the inner act: no label, network, server path or --rm of the daemon's" bash -c \
   "! grep -qE -- '--container-options|--network|artifact-server-path artifacts|--rm|-P wid-systemd=( |$)' <(head -1 '$FAKE_STATE/act.inner')"
 check "daemon ci systemd: the inner act: offline, its own server path and cache" bash -c \
-  "grep -q -- '--action-offline-mode .*--artifact-server-path /home/runner/.bana/artifacts --action-cache-path /home/runner/.cache/act' <(head -1 '$FAKE_STATE/act.inner')"
+  "grep -q -- '--action-offline-mode .*--artifact-server-path /home/runner/.bana/artifacts --artifact-server-addr 127.0.0.1 --cache-server-addr 127.0.0.1 --action-cache-path /home/runner/.cache/act' <(head -1 '$FAKE_STATE/act.inner')"
 check "daemon ci systemd: all its act said in the build's systemd.log" grep -q '"jobID":"plan"' "$T/w/build/systemd.log"
 check "daemon ci systemd: no container left" same "$(ls "$FAKE_STATE/ctr" 2>/dev/null)" ""
 # A cancel (SIGINT, then a second one) reaches the act in the container, once each.
@@ -1162,7 +1293,7 @@ kill "$reader"
 wait "$reader" 2>/dev/null || true
 touch "$FAKE_STATE/late"
 wait "$p" && st=0 || st=$?
-check "daemon ci systemd: both acts run on when the daemon's pipes close" same "$st $(sort "$FAKE_STATE/act.survived" 2>/dev/null | tr '\n' ' ')" "0 inner inner inner ok "
+check "daemon ci systemd: both acts run on when the daemon's pipes close" same "$st $(sort "$FAKE_STATE/act.survived" 2>/dev/null | tr '\n' ' ')" "0 inner inner inner inner ok "
 rm -f "$T/w/daemon.out" "$FAKE_STATE/late"
 cd "$src"
 # By hand, Ctrl-C to the group: bash passes it on once; the container's act ends, and goes.

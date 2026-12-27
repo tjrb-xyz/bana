@@ -190,16 +190,21 @@ nothing with `--remote`, whose lines come from GitHub.
 A job that runs `systemctl --user`, `loginctl` or a user service needs systemd, which act's containers lack.
 Give it `runs-on: [self-hosted, <prefix>-systemd]` (or `act.platform.<label> = systemd` for a label of your
 own; `act.platform.<prefix>-systemd = skip` opts out). bana ci runs act first, which skips those jobs, then
-each of them in a fresh container of `act.image` whose PID 1 is systemd, one after the other (on GitHub each job
-has a machine of its own). Inside, act runs the job in host mode as `runner`, your uid (1001 for root), with
-passwordless sudo, lingering, its systemd user manager running. bana's view says so before act starts (`→
-background-linux: next, in a systemd container`), then shows the job as any other.
+each of them in a fresh container of `act.image` whose PID 1 is systemd, one after the other, and each entry of
+a matrix in one of its own (act's `--matrix` picks it; on GitHub each job has a machine of its own). A systemd
+job whose `if:` reads a need's outputs, which act's dry run cannot see, runs too, and so does one behind it whose
+`runs-on` names `<prefix>-systemd`; one whose need failed is skipped, as act skips any job then. Inside, act runs
+the job in host mode as `runner`, your uid (1001 for root), with passwordless sudo, lingering, its systemd user
+manager running. bana's view says so before act starts (`→ background-linux: next, in a systemd container`),
+then shows the job as any other.
 
 The container is unprivileged: Docker's default capabilities, seccomp and AppArmor profile, a cgroup namespace
 of its own (writable in its own subtree only, which needs Docker 28 or later and rootful Docker), no device, no
-Docker socket, no namespace of the host's, and every mount read-only (the checkout; the event, secrets and vars
-files go in as copies). Its uploads come back into act's artifact directory, checked as plain files. Docker,
-ssh and the image's timers are masked. The act inside is the pinned Linux act 0.2.89 for the container's CPU,
+Docker socket, no namespace of the host's, and every mount read-only (the checkout, and a linked worktree's
+repository; of act's cache, its cached actions alone; the event, secrets and vars files go in as copies). Its
+network is the run's (`act.network`), `none` too, but never another's: with `host` or `container:…` it is on
+Docker's bridge, and bana says so. Its uploads come back into act's artifact directory, checked as plain files.
+Docker, ssh and the image's timers are masked. The act inside is the pinned Linux act 0.2.89 for the container's CPU,
 downloaded once into `~/.bana/act-linux` and checked against its sha256. What it says goes to
 `~/.bana/<prefix>/ci/last.systemd.log` (the daemon's: `systemd.log` in the build), and only the job's own lines
 reach the run's log. Ctrl-C (or the daemon's cancel) reaches the act running then, once; the container goes
@@ -208,7 +213,13 @@ before the run ends, also when bana is killed.
 How these runs differ from GitHub's:
 - The jobs a systemd job needs run again inside its container, hidden, in host mode, as `runner` in
   `act.image` (an image-labelled need runs in `act.image` too). A need that fails there fails the systemd job,
-  with the side log's path.
+  with the side log's path. A need on this machine itself (a Mac's job, in act's host mode) has no place there:
+  the systemd job is *not run here (needs macos, which runs on this machine itself, not in a container)*.
+- What the container holds, a systemd job reads, as root through sudo: the whole checkout as it is here,
+  `.gitignore`d files too (act's own containers get a copy without them), the cached actions, and the run's
+  secrets (`GITHUB_TOKEN`, gh's by default, or a `--secret-file`'s copy), which the act inside holds for the
+  steps that ask for them. By hand that is your own code on your own machine: keep what you would not hand a
+  job out of the checkout. The daemon's builds and bana split's runner build fresh clones.
 - A job that needs a systemd job is not run (act runs a job with the jobs it needs): *not run here (needs
   background-linux, a systemd job)*. `bana add` names these; drop the need, or accept that.
 - Without Docker 28, or with rootless Docker, systemd jobs are *not run here* with the reason, and the build
@@ -216,9 +227,13 @@ How these runs differ from GitHub's:
 - Inside: no `DynamicUser=` system units (226/NAMESPACE), no `PrivateUsers=` user units (217/USER), other
   sandboxing options are skipped silently, `/run/user/<uid>` is `noexec`, and `systemd-run --user` and
   `busctl --user` need a step that installs `dbus-user-session` (`systemctl --user` works without it).
-- LIVE-CHECK (not yet run on these): a Mac with OrbStack, and one with Docker Desktop: `bana ci` in a copy of
-  examples/example (`background-linux` passes, `package` is not run here with its reason, Ctrl-C mid-job leaves
-  no container, uid 501 reads the checkout), and `--x64` under Rosetta.
+- LIVE-CHECK (not yet run on these): a Mac with OrbStack, and one with Docker Desktop, in a scratch
+  repository whose `.github/workflows/ci.yml` is [tests/fixtures/systemd/ci.yml](tests/fixtures/systemd/ci.yml)
+  (prefix `wid`; tests/systemd.sh runs only on Linux): `bana ci` passes `sd`, each entry of `sd2` and `gated`,
+  and says `after` is not run here with its reason; uid 501 reads the checkout; Ctrl-C mid-job, and `kill -9`
+  of `bana ci` mid-job, leave no `bana-systemd-*` container (`docker exec -i` holding the lifeline through the
+  Mac's Docker engine); with the daemon (`bana add`, a push), a cancel from its page stops the job inside its
+  container and ends the build; and `--x64` under Rosetta.
 
 Limits worth knowing:
 - act uses your working tree only for a checkout step without `ref:` (or with `ref:` equal to the current ref).
