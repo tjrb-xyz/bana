@@ -1713,9 +1713,10 @@ mod tests {
         assert_eq!(after_brick(&format!("{BRICK} app 4m +2")), "app 4m +2");
         assert_eq!(after_brick("bana"), "bana");
         assert_eq!(ICON.len(), (ICON_SIDE * ICON_SIDE * 4) as usize);
+        let green = |p: &&[u8]| p[3] > 200 && p[1] > 150 && p[0] < 40;
         assert!(
-            ICON.chunks(4).any(|p| p == [0x00, 0xa7, 0x3e, 0xff]),
-            "the mark's green"
+            ICON.chunks(4).filter(green).count() > 20,
+            "the mark is on it"
         );
     }
 
