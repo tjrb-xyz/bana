@@ -148,17 +148,29 @@ that project:
 - the release bana asks about, or `#p=<prefix>&release=<tag>` ([Releases](#releases));
 - *Pause automatic builds* ([Projects](#projects)), *Check now* (fetch at once) and *Clear queue* (drops a
   backlog after a long time away);
-- *Run now*: a branch or tag at a tier, at the front of the queue. That is how a nightly runs;
-- the queue, each build with *Remove*;
-- the build: its jobs, the live log of the one you pick (a failed step opens by itself), *Cancel* and *Re-run*
-  (the same commit and tier again, even if it was built), and on a failed build *Fix with Claude*
-  ([FIX.md](FIX.md)), then the fix's card: its rounds, *Keep*, *Push*, *Compare on GitHub*, *More rounds* and
-  *Discard*;
+- *Run now…*: a branch or tag's head at a tier, all jobs or one (one job: below), at the front of the
+  queue, once you say yes. That is how a nightly runs;
+- the queue, each build with *Remove* (a one-job build says `· job JOB`);
+- the build: its jobs, the live log of the one you pick (a failed step opens by itself), *Run JOB…* for the job
+  picked (at its ref's current head), *Cancel* and *Re-run…* (the same commit, tier and job again, even if it was
+  built), and on a failed build *Fix with Claude* ([FIX.md](FIX.md)), then the fix's card: its rounds, *Keep*,
+  *Push*, *Compare on GitHub*, *More rounds* and *Discard*;
 - the build's *Report* (once it ended): the CI report's table, the rest as text, with *Copy* and *Download*;
 - the build's *Files* ([below](#a-builds-files)): each with its size, platform and *Download*, and the command
   that installs them here;
 - the history (the last 100 builds, each with its tests' share, `tests 95%`, and its files, `4 files`), and the
   pushes not built.
+
+*Run now…*, *Run JOB…* and *Re-run…* ask first, and the question says what will run: all jobs or one, the ref
+and its commit, the tier, and for a split project that it runs on the public repo's GitHub Actions, its log public
+by ids (or whole, with `split.logs = public`).
+
+**One job** is that job and the jobs it needs (`bana ci -j JOB`). It posts their statuses
+(`bana/JOB`…) but not the build's own `bana`, which speaks for the whole workflow; it moves no green, does not
+count as built (the commit's push build still runs), is never a release's build, and keeps none of its uploads.
+It never becomes the menu bar's last build or its *Fix #N with Claude…*, so a passing one cannot hide a full
+build's failure. Its build shows only the jobs it ran, and its description says `job JOB only`, as does a split
+project's commit comment. `bana daemon status` shows `· job JOB` on its running and queued lines.
 
 The runner pool's sections follow, under *Runner pool (optional)*, for the project shown. `bana manager` opens
 this page too while the daemon runs. With no project yet the page says to run `bana add`; a project the daemon
@@ -179,7 +191,7 @@ A push runs when:
    `[skip actions]`, `[actions skip]`;
 3. the workflow is in that commit;
 4. that commit has not been built at that tier already, so the same commit on a new branch, or pushed again, does
-   not run twice (*Re-run* does). A tag always runs, even on a commit built already: its build is the release.
+   not run twice (*Re-run* does, and a one-job build leaves it to come). A tag always runs, even on a commit built already: its build is the release.
 
 The rules come from `bana add`, never from the pushed commit, so a branch cannot widen them. Pull requests from
 forks never reach the daemon: it fetches only branches and tags.
@@ -214,6 +226,16 @@ A build that takes longer than `daemon.timeout` (120 minutes of awake time) is c
 SIGINT, so its cleanup and `always()` steps run; a second one after 60 s, and after 30 s more act and everything
 it started are killed. After every build the daemon ends any process the build left behind and removes act's
 workspaces; after one that did not end on its own, its job containers too.
+
+Jobs that need systemd (`<prefix>-systemd`, or `act.platform.<label> = systemd`) run after act, each in a
+systemd container of its own ([README](../README.md#jobs-that-need-systemd)). `bana ci` then stays act's parent
+(and the lock's pid) until the last of them ends, rather than exec'ing act; a build without such a job runs as
+before. The cancel's SIGINT, and the second one, reach the act running then, once each: the first act, or the
+one in the container. The container is labelled `xyz.tjrb.bana=<prefix>` and named `bana-systemd-<prefix>`;
+`bana ci` removes it before it ends (also on an error, and through a lifeline when it is killed), and the
+daemon's cleanup after a build that did not end on its own, and after a restart, removes any container with
+the project's label. What the act in the container said is in the build's `systemd.log`; only the job's own
+lines reach `act.jsonl`.
 
 ## Fix rounds
 
@@ -251,7 +273,7 @@ it has none. An ended build without a report (one from before bana wrote them) g
 | `kind` | Fields |
 |---|---|
 | `build` | `schema`, `builder` (`act 0.2.89`), `bana`, `repo`, `ref`, `sha`, `tier`, `machine`, `network`, `trigger`, `started`, `ended` (Unix seconds), `result`: `success`, `failure`, `error` or `unknown` |
-| `job` | `key` (`package (linux-arm64)`), `job` (its id), `matrix`, `result`: `success`, `failure`, `skipped`, `unsupported` (no platform here), `not_planned` (the plan left it out), `cancelled` or `unknown`; `ms` |
+| `job` | `key` (`package (linux-arm64)`), `job` (its id), `matrix`, `result`: `success`, `failure`, `skipped`, `unsupported` (not run here), `not_planned` (the plan left it out), `cancelled` or `unknown`; `ms`; `elsewhere`: why an unsupported job did not run here, when bana or act's skip says (`needs sd, a systemd job`) |
 | `step` | `key`, `step` (its name), `stage` (`Pre`, `Main`, `Post`; empty for Set up job and Complete job), `result`, `ms`, `owner`: `project`, `bana` or `act`, `continued` (continue-on-error) |
 | `tests` | `key`, `step`, `tool` (`cargo`, `nextest`, `vitest`, `jest`, `node`, `pytest`, `unittest`, `go`, whose counts are packages and are shown apart), `passed`, `failed`, `skipped`, `incomplete` (not every test ran: the tool stopped early, or the step never ended) |
 | `test` | `key`, `step`, `name`, `result` (`passed`, `failed`, `skipped`), `binary`, `at` (FILE:LINE:COL), `message` |
@@ -266,7 +288,12 @@ it has none. An ended build without a report (one from before bana wrote them) g
 Lines come in that order, a job's steps after it, a step's lines after it; unknown kinds and fields are skipped.
 act's `--json` lines that the daemon reads: `jobID`, `matrix`, `step`, `stepID` (`stepid` for Set up job),
 `stage`, `msg` with `raw_output` (a step's output), `stepResult` with `executionTime` (ns), `jobResult`, and
-optionally `command` (`summary`, `error`, `warning`, `notice`); `actlog.rs` has the details.
+optionally `command` (`summary`, `error`, `warning`, `notice`); `actlog.rs` has the details. bana's own lines
+come in the same shape, for jobs act skips that need systemd: `"msg":"bana: next, in a systemd container"`
+before act starts (the job's own lines, from act in its container, come later and make it run), or
+`"msg":"bana: not run here: WHY"`. A job act skipped runs again only after bana's `next`, and a job's result,
+once it has one, stays. A line of the build's that is an object with a key `bana` (but bana split's
+`"bana":"remote"`) is kept as text: only the daemon writes its marks (a cancel's) into `act.jsonl`.
 
 ## A build's files
 
@@ -550,13 +577,14 @@ Logs stay on the machine.
 | `~/.bana/<prefix>/daemon/settings` | the project's settings, from bana.conf: while it is there, the project is added |
 | `~/.bana/<prefix>/daemon/paused` | there while the project is paused |
 | `~/.bana/<prefix>/src/` | the daemon's clone |
-| `~/.bana/<prefix>/builds/<id>/` | each build: `build.json`, `act.jsonl` (act's log), `event.json`, `results.jsonl` and `report.md` (the CI report), `artifacts/` (act's), `dist/` (a green build's files and installer) |
+| `~/.bana/<prefix>/builds/<id>/` | each build: `build.json`, `act.jsonl` (act's log), `systemd.log` (the act in each systemd container, all of it), `event.json`, `results.jsonl` and `report.md` (the CI report), `artifacts/` (act's), `dist/` (a green build's files and installer) |
 | `~/.bana/<prefix>/act-cache/` | act's actions, and the macOS jobs' copies while they run |
 | `~/.bana/<prefix>/releases/` | each release: `<tag>.json`, `<tag>.log` (what gh said when it was published) and `<tag>.notes.md` (what went on GitHub) |
 | `~/.bana/<prefix>/fix/` | *Fix with Claude* and `bana fix`: each fix's worktree, and beside it `<sha7>.d/` with its brief and `rounds.json` ([FIX.md](FIX.md)) |
 | `~/.bana/<prefix>/state.json` | the queue, the heads seen, each branch's last green commit |
 | `~/.bana/<prefix>/vars` | optional, yours: `KEY=value` lines for `vars.*` |
 | `~/.bana/act.lock` | the lock shared with `bana ci` |
+| `~/.bana/act-linux/` | the pinned Linux act that systemd containers run, downloaded once a CPU |
 | `~/Library/Logs/bana/bana.log` | the daemon's log on a Mac (`journalctl --user -u bana` on Linux) |
 
 The last 100 builds are kept, and their artifacts and files for 7 days, but for the newest files of each branch
@@ -574,6 +602,7 @@ On loopback, behind the token in `~/.bana/manager-token` but for the health:
 | `GET /ci/v1/projects` | a line a project: `{prefix, repo, checkout, paused, error, queue, running, last}` |
 | `POST /ci/v1/projects` | read the projects' settings again (`bana add`, `remove`, `pause` and `resume` send it): start the new ones, start the changed ones again, drop the removed ones; the same answer |
 | `/ci/v1/p/<prefix>/…` | the project's routes: `local`, `builds…`, `fixes…`, `releases…`, `daemon` (`{paused}`), `daemon/poll`, `queue/clear`, and the runner pool's. 404 for a project not added, 503 for one the daemon cannot start |
+| `POST /ci/v1/p/<prefix>/builds` | *Run now*: `{ref, tier, job}`, `job` optional (a workflow job id: that job and the jobs it needs); `{build}`; 400 for a ref, tier or job it refuses, 422 for a body of any other shape (an unknown key, a `job` list) |
 
 The push hook posts `/ci/v1/p/<prefix>/daemon/poll`, with the port from `~/.bana/daemon.d/settings`.
 
