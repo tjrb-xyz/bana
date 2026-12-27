@@ -19,7 +19,7 @@ T=$(cd "$(mktemp -d)" && pwd -P)
 port=8479 n=0 fails=0
 R=https://releases.test/bana/releases
 export BANA_HOME=$T/bana PATH=$T/bin:$PATH
-unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_BIN_HOME BANA_DAEMON_BIN BANA_RELEASES INVOCATION_ID
+unset XDG_CONFIG_HOME XDG_DATA_HOME XDG_BIN_HOME BANA_DAEMON_BIN BANA_RELEASES
 mkdir -p "$T/bin" "$T/releases"
 p=$T/p b=$T/b
 

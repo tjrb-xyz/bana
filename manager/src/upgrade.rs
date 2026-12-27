@@ -216,8 +216,8 @@ pub async fn run(command: &Path, tag: &str, m: &Machine, from: &str) -> String {
     if let Ok(r) = std::env::var("BANA_RELEASES") {
         env.push(("BANA_RELEASES".into(), r));
     }
-    // systemd sets INVOCATION_ID for what a unit runs.
-    let mut run = if cfg!(target_os = "linux") && std::env::var_os("INVOCATION_ID").is_some() {
+    let cgroup = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let mut run = if cgroup.contains("/bana.service") {
         let mut c = Command::new("systemd-run");
         c.args(["--user", "--collect", "--quiet", "--wait"]);
         c.args(env.iter().map(|(k, v)| format!("--setenv={k}={v}")));
