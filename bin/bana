@@ -304,7 +304,8 @@ settings() {
   for k in repo prefix labels vm vm_x64 linux_user packages.linux path hook.mac hook.linux \
     runner_version workflow tiers tier_input act.image act.network act.args act.docker_config ci.log keep keep_max_gb \
     daemon.branches daemon.tags daemon.tier daemon.tag_tier daemon.poll daemon.timeout \
-    daemon.supersede daemon.token daemon.label fix.rounds fix.token fix.allow fix.turns fix.budget_usd \
+    daemon.supersede daemon.token daemon.label issue.label issue.turns issue.budget_usd \
+    fix.rounds fix.token fix.allow fix.turns fix.budget_usd \
     install.name install.bins install.hook install.hook_ps1 install.prefix install.bin install.config \
     release.files release.platforms release.repo split.repo split.ci split.logs tart_name; do
     case $k in
@@ -321,6 +322,9 @@ settings() {
     ci.log) v=$(conf ci.log yes) ;;
     keep_max_gb) v=$(conf keep_max_gb 0) ;;
     daemon.*) v=$(daemon_conf "$k") ;;
+    issue.label) v=$(conf "$k" none) ;;
+    issue.turns) v=$(conf "$k" 100) ;;
+    issue.budget_usd) v=$(conf "$k" 10) ;;
     fix.rounds) v=$(conf "$k" 5) ;;
     fix.token) v=$(conf "$k" none) ;;
     fix.turns) v=$(conf "$k" 60) ;;

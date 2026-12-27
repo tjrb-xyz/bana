@@ -73,7 +73,10 @@ pub const UNTESTED: &str = "You changed files since bana last ran the failed job
 /// A fix's rounds when the daemon's settings say none (`fix.rounds`).
 const ROUNDS: u32 = 5;
 /// fix.json's version.
-const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 1;
+/// [`Fix::origin`] of a GitHub issue's work ([`crate::issue`]): it starts at the
+/// default branch's head, where nothing failed, and its rounds run every job.
+pub const ISSUE: &str = "issue";
 /// The brief keeps this many lines of an annotation's message.
 const ANNOTATION_LINES: usize = 20;
 
@@ -92,6 +95,8 @@ pub enum Source {
         git_ref: Option<String>,
         tier: Option<String>,
     },
+    /// A GitHub issue, by its number: no failure ([`crate::issue`] prepares it).
+    Issue(u64),
 }
 
 /// Why a fix could not be prepared.
@@ -247,9 +252,10 @@ pub struct Prepared {
 #[serde(default)]
 pub struct Fix {
     pub version: u32,
-    /// The failing commit's first 7 hex digits: the fix's name.
+    /// The failing commit's first 7 hex digits: the fix's name (`issue-12` for
+    /// an issue's).
     pub fix: String,
-    /// `build`, `run` (a hand bana ci) or `log` (a pasted log).
+    /// `build`, `run` (a hand bana ci), `log` (a pasted log) or [`ISSUE`].
     pub origin: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub build: Option<u64>,
@@ -466,14 +472,26 @@ pub fn fixes(dir: &Path) -> Vec<Fix> {
     all
 }
 
+/// A name [`find`] takes: 4 to 64 hex digits of the failing commit, or an
+/// issue's (`issue-12`).
+pub fn valid_name(name: &str) -> bool {
+    (4..=64).contains(&name.len()) && hex(name) || crate::issue::number(name).is_some()
+}
+
 /// Which fix a name (or the directory) means.
 pub fn find(dir: &Path, name: Option<&str>, cwd: Option<&Path>) -> Result<String, Error> {
     let all = fixes(dir);
     if let Some(n) = name {
         let n = n.trim().to_ascii_lowercase();
+        // An issue's only by its name: it may start at a commit that failed.
         let hits: Vec<&Fix> = all
             .iter()
-            .filter(|f| n.len() >= 4 && hex(&n) && (f.sha.starts_with(&n) || n.starts_with(&f.fix)))
+            .filter(|f| {
+                if f.origin == ISSUE {
+                    return f.fix == n;
+                }
+                n.len() >= 4 && hex(&n) && (f.sha.starts_with(&n) || n.starts_with(&f.fix))
+            })
             .collect();
         return match hits[..] {
             [f] => Ok(f.fix.clone()),
@@ -500,7 +518,13 @@ pub fn ahead(f: &Fix, git: &str, path: Option<&str>) -> Option<u64> {
     count(git, path, Path::new(&f.checkout), &f.sha, &f.branch)
 }
 
-fn count(git: &str, path: Option<&str>, checkout: &Path, sha: &str, branch: &str) -> Option<u64> {
+pub(crate) fn count(
+    git: &str,
+    path: Option<&str>,
+    checkout: &Path,
+    sha: &str,
+    branch: &str,
+) -> Option<u64> {
     let range = format!("{sha}..refs/heads/{branch}");
     run_git(git, path, checkout, &["rev-list", "--count", &range], 30)
         .ok()?
@@ -624,7 +648,7 @@ fn gitdir_of(dir: &Path) -> Option<PathBuf> {
 
 /// A checkout's common git directory: its `.git`, or for a checkout that is
 /// itself a linked worktree (or a submodule), the one its `.git` file names.
-fn common_dir(checkout: &Path) -> Option<PathBuf> {
+pub(crate) fn common_dir(checkout: &Path) -> Option<PathBuf> {
     let dotgit = checkout.join(".git");
     if dotgit.is_dir() {
         return std::fs::canonicalize(dotgit).ok();
@@ -906,6 +930,13 @@ pub fn commit_green(
         .cloned()
         .collect();
     if !untested.is_empty() {
+        if f.origin == ISSUE {
+            return Err(Error::Refused(format!(
+                "round {} ran {} only: call run_jobs without jobs (it runs them all), then commit",
+                last.n,
+                names(&last.jobs)
+            )));
+        }
         return Err(Error::Refused(format!(
             "round {} ran {}, not {}, which failed: call run_jobs without jobs (it runs those), then commit",
             last.n,
@@ -922,6 +953,12 @@ pub fn commit_green(
     }
     let base = g(&["rev-parse", "--verify", &format!("{}^{{tree}}", f.sha)])?;
     if base.trim() == tree {
+        if f.origin == ISSUE {
+            return Err(Error::Refused(format!(
+                "nothing is changed since {}, where this started: nothing to commit",
+                short(&f.sha)
+            )));
+        }
         return Err(Error::Refused(format!(
             "round {} passed unchanged: its tree is the failing commit's, so the failure is environmental or flaky, not fixed",
             last.n
@@ -1214,6 +1251,10 @@ pub fn push_fix(
 
 /// GitHub's compare page for a fix's branch, against the branch that failed.
 pub fn compare(f: &Fix) -> Option<String> {
+    // An issue's ref is its own branch: its pull request shows the changes.
+    if f.origin == ISSUE {
+        return None;
+    }
     let repo = f.repo.as_deref().filter(|r| crate::valid_repo(r))?;
     let base = f.git_ref.as_deref()?.strip_prefix("refs/heads/")?;
     let enc = |s: &str| url_encode(s).replace("%2F", "/");
@@ -1238,6 +1279,34 @@ pub fn drop_fix(
     delete_branch: bool,
 ) -> Result<Dropped, Error> {
     let f = record(dir, name)?;
+    if crate::issue::running(dir, &f.fix) {
+        return Err(Error::Refused(format!(
+            "Claude Code works on {} now: stop it first (bana's page), or wait",
+            f.fix
+        )));
+    }
+    drop_it(dir, &f, git, path, force, delete_branch)
+}
+
+/// The worktree of an issue whose pull request is over goes, by the daemon,
+/// which is about to make another: as [`drop_fix`], and never by force.
+pub(crate) fn drop_worktree(
+    dir: &Path,
+    name: &str,
+    git: &str,
+    path: Option<&str>,
+) -> Result<Dropped, Error> {
+    drop_it(dir, &record(dir, name)?, git, path, false, false)
+}
+
+fn drop_it(
+    dir: &Path,
+    f: &Fix,
+    git: &str,
+    path: Option<&str>,
+    force: bool,
+    delete_branch: bool,
+) -> Result<Dropped, Error> {
     let (checkout, wt) = (Path::new(&f.checkout), Path::new(&f.worktree));
     let g = |cwd: &Path, args: &[&str], secs| run_git(git, path, cwd, args, secs);
     let indent = |text: &str| {
@@ -1247,7 +1316,7 @@ pub fn drop_fix(
             .collect::<String>()
     };
     if wt.is_dir() && !force {
-        check_worktree(&f).map_err(|e| {
+        check_worktree(f).map_err(|e| {
             Error::Refused(format!(
                 "{e}: bana fix drop {} --force removes it without looking",
                 f.fix
@@ -1333,7 +1402,7 @@ pub fn drop_fix(
         kept: None,
         deleted: false,
     };
-    if let Some(n) = ahead(&f, git, path).filter(|n| *n > 0 && !delete_branch) {
+    if let Some(n) = ahead(f, git, path).filter(|n| *n > 0 && !delete_branch) {
         // The fix stays for bana fix push; its rounds went with the worktree.
         for file in ["rounds.json", "gate"] {
             let _ = std::fs::remove_file(state.join(file));
@@ -1612,6 +1681,7 @@ fn read_source(p: &Prepare) -> Result<Failed, Error> {
                 log_path: None,
             })
         }
+        Source::Issue(n) => Err(Error::NotFailed(format!("issue {n} is no failure"))),
         Source::Log {
             text,
             sha,
@@ -1752,7 +1822,7 @@ pub(crate) fn daemon_settings(dir: &Path) -> BTreeMap<String, String> {
 
 /// The commit as a full sha, fetched from the daemon's clone when the checkout
 /// lacks it (a push from elsewhere).
-fn commit(p: &Prepare, checkout: &Path, spec: &str) -> Result<String, Error> {
+pub(crate) fn commit(p: &Prepare, checkout: &Path, spec: &str) -> Result<String, Error> {
     if !(spec == "HEAD" || spec.len() >= 4 && spec.len() <= 64 && hex(spec)) {
         return Err(Error::Failed(format!("not a commit: {spec}")));
     }
@@ -1789,7 +1859,7 @@ fn commit(p: &Prepare, checkout: &Path, spec: &str) -> Result<String, Error> {
 /// The worktree at `wt` on `branch`: the one there, or one made now (on the
 /// branch if it is left from an earlier fix, else on a new branch at `sha`).
 /// Whether the branch was there already, and whether the worktree is new.
-fn worktree(
+pub(crate) fn worktree(
     p: &Prepare,
     checkout: &Path,
     wt: &Path,
@@ -1841,7 +1911,7 @@ fn real(path: &Path) -> PathBuf {
 
 /// The worktree's submodules, with gh as git's only credential helper, as the
 /// daemon's builds get them.
-fn submodules(p: &Prepare, wt: &Path) -> Result<(), String> {
+pub(crate) fn submodules(p: &Prepare, wt: &Path) -> Result<(), String> {
     let helper = format!("credential.helper=!{} auth git-credential", sh_quote(&p.gh));
     git(
         p,
@@ -1866,7 +1936,7 @@ fn submodules(p: &Prepare, wt: &Path) -> Result<(), String> {
 /// The worktree's .claude/settings.local.json, and the exclude line that keeps
 /// it out of commits, unless the project tracks that file. What went wrong,
 /// as the brief says it.
-fn claude_settings(p: &Prepare, checkout: &Path, wt: &Path) -> Result<(), String> {
+pub(crate) fn claude_settings(p: &Prepare, checkout: &Path, wt: &Path) -> Result<(), String> {
     let tracked = git(p, wt, &["ls-files", "--", SETTINGS_LOCAL], 30)
         .map_err(|e| format!("{SETTINGS_LOCAL}: not written ({e})"))?;
     if !tracked.trim().is_empty() {
@@ -2055,7 +2125,7 @@ pub(crate) fn parse_pins(workflow: &str) -> Vec<String> {
 
 /// git in `cwd` with the owner's hooks off: its output, or what it said went
 /// wrong (its last line), or that it took longer than `secs`.
-fn git(p: &Prepare, cwd: &Path, args: &[&str], secs: u64) -> Result<String, String> {
+pub(crate) fn git(p: &Prepare, cwd: &Path, args: &[&str], secs: u64) -> Result<String, String> {
     run_git(&p.git, p.path.as_deref(), cwd, args, secs)
 }
 
@@ -2173,7 +2243,7 @@ fn verb<'a>(args: &[&'a str]) -> &'a str {
 }
 
 /// An exclusive lock on `path` (flock), held until the file is dropped.
-fn lock(path: &Path) -> Result<std::fs::File, Error> {
+pub(crate) fn lock(path: &Path) -> Result<std::fs::File, Error> {
     use std::os::unix::io::AsRawFd;
     let f = std::fs::OpenOptions::new()
         .create(true)
@@ -3000,7 +3070,7 @@ fn hex(s: &str) -> bool {
 }
 
 /// A sha's first 7 digits; anything else as it is.
-fn short(s: &str) -> &str {
+pub(crate) fn short(s: &str) -> &str {
     if s.len() > 7 && hex(s) {
         &s[..7]
     } else {
@@ -3050,7 +3120,7 @@ fn short_error(text: &str) -> String {
 
 /// At most `max` characters, cut at a word where one is near. `...`, not `…`:
 /// Claude Code's NFKC makes that three characters of the link's.
-fn cut_words(s: &str, max: usize) -> String {
+pub(crate) fn cut_words(s: &str, max: usize) -> String {
     let s = one_line(s);
     if s.chars().count() <= max {
         return s;
@@ -3063,7 +3133,7 @@ fn cut_words(s: &str, max: usize) -> String {
     format!("{}...", kept.trim_end())
 }
 
-fn one_line(s: &str) -> String {
+pub(crate) fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -3197,19 +3267,19 @@ fn sh_word(s: &str) -> String {
     }
 }
 
-fn io(path: &Path, e: std::io::Error) -> Error {
+pub(crate) fn io(path: &Path, e: std::io::Error) -> Error {
     Error::Failed(format!("{}: {e}", path.display()))
 }
 
 /// A file, whole or not at all: a temporary file, then renamed.
-fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
     std::fs::write(&tmp, bytes)
         .and_then(|_| std::fs::rename(&tmp, path))
         .map_err(|e| io(path, e))
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)

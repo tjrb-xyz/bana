@@ -16,6 +16,7 @@ pub mod artifacts;
 pub mod daemon;
 pub mod fix;
 pub mod guard;
+pub mod issue;
 pub mod mcp;
 pub mod notes;
 pub mod registry;

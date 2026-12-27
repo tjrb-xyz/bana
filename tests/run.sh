@@ -729,6 +729,28 @@ print(q["cwd"][0], q["q"][0] == open(sys.argv[2], encoding="utf-8").read())' "$l
   check "fix list: the hand run's" has "$T/out" "$x2  open; bana/fix-$x2: no commits yet (bana ci here, on ${br#refs/heads/})"
   check "fix list: the daemon build's" has "$T/out" "$x3  open; bana/fix-$x3: no commits yet (daemon build 42, on ${br#refs/heads/})"
 
+  # An issue's work is a fix by its own name (issue-12), its session Claude Desktop's to open.
+  i=$d/fix/issue-12.d
+  mkdir -p "$i" "$d/fix/issue-12"
+  python3 -c 'import json, sys
+f = json.load(open(sys.argv[1]))
+wt = f["worktree"].rsplit("/", 1)[0] + "/issue-12"
+f.update(fix="issue-12", origin="issue", branch="bana/issue-12", worktree=wt, updated=1)
+json.dump(f, open(sys.argv[2] + "/fix.json", "w"), indent=2)
+json.dump({"number": 12, "title": "Say \"hi\"", "state": "done", "session": "5e55-10n"}, open(sys.argv[2] + "/issue.json", "w"), indent=2)
+' "$d/fix/$x1.d/fix.json" "$i"
+  bash "$bana" fix list >"$T/out" 2>&1 || true
+  check "fix list: an issue's, by its name and title" has "$T/out" '(issue #12: Say "hi")'
+  bash "$bana" fix open issue-12 >"$T/out" 2>&1 || true
+  check "fix open issue-12: its session, in Claude Desktop" same "$(tr '\n' ' ' <"$FAKE_STATE/claude.args" 2>/dev/null)" \
+    "--desktop --resume 5e55-10n "
+  bash "$bana" fix open "$x1" >"$T/out" 2>&1 || true
+  check "fix open: a failure's fix has no session of bana's" has "$T/out" "bana fix open is for an issue's session"
+  sed 's/"done"/"running"/' "$i/issue.json" >"$i/new" && mv "$i/new" "$i/issue.json"
+  bash "$bana" fix open issue-12 >"$T/out" 2>&1 || true
+  check "fix open: not while Claude works on it" has "$T/out" "Claude Code still works on issue-12"
+  rm -rf "$i" "$d/fix/issue-12"
+
   # push goes to origin (a local bare one here); --pr asks gh for a pull request.
   bash "$bana" fix push "$x1" >"$T/out" 2>&1 || true
   check "fix push: nothing to push without a commit" has "$T/out" "bana/fix-$x1 has no commits on $x1 yet"
@@ -1820,6 +1842,12 @@ BANA_DAEMON_POLL=5 bash "$bana" add </dev/null >"$T/out" 2>&1 || true
 check "add: checks daemon.poll" has "$T/out" "daemon.poll: seconds, at least 10"
 BANA_DAEMON_LABEL='please build' bash "$bana" add </dev/null >"$T/out" 2>&1 || true
 check "add: checks daemon.label" has "$T/out" "daemon.label: a word"
+BANA_ISSUE_LABEL='for claude' bash "$bana" add </dev/null >"$T/out" 2>&1 || true
+check "add: checks issue.label" has "$T/out" "issue.label: a word"
+BANA_ISSUE_TURNS=0 bash "$bana" add </dev/null >"$T/out" 2>&1 || true
+check "add: checks issue.turns" has "$T/out" "issue.turns: a number from 1 to 9999, not '0'"
+BANA_ISSUE_BUDGET_USD=lots bash "$bana" add </dev/null >"$T/out" 2>&1 || true
+check "add: checks issue.budget_usd" has "$T/out" "issue.budget_usd: dollars, like 10 or 2.50, not 'lots'"
 BANA_DAEMON_TIER=weekly bash "$bana" add </dev/null >"$T/out" 2>&1 || true
 check "add: checks daemon.tier" has "$T/out" "daemon.tier: one of quick nightly release"
 BANA_FIX_ROUNDS=0 bash "$bana" add </dev/null >"$T/out" 2>&1 || true
@@ -1838,6 +1866,8 @@ check "settings: daemon.timeout" has "$T/out" "daemon.timeout = 120"
 check "settings: daemon.supersede" has "$T/out" "daemon.supersede = queued"
 check "settings: daemon.token" has "$T/out" "daemon.token = gh"
 check "settings: daemon.label" has "$T/out" "daemon.label = bana"
+check "settings: issue.*, off by default" same "$(grep '^issue\.' "$T/out" | tr '\n' ' ')" \
+  "issue.label = none issue.turns = 100 issue.budget_usd = 10 "
 check "settings: fix.*, with their defaults" same "$(grep '^fix\.' "$T/out" | tr '\n' ' ')" \
   "fix.rounds = 5 fix.token = none fix.allow =  fix.turns = 60 fix.budget_usd = 5 "
 check "bana init is said only where it points to bana add" same "$(grep -rn 'bana init' "$here/../bin" "$here/../lib" \
