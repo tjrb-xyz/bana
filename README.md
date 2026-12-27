@@ -1,5 +1,7 @@
 # bana
 
+<a href="https://tjrb.xyz"><img src="docs/tjrb-xyz.svg" alt="" height="18"> tjrb.xyz</a>
+
 bana runs a project's GitHub Actions workflow on your own machines, for CI that is too long, too big or too
 hardware-bound for GitHub's runners. It is small on purpose, and it works in three ways:
 
