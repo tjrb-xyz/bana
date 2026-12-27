@@ -159,7 +159,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 mod issues;
@@ -1080,6 +1080,9 @@ struct Shared {
     /// Wakes the issuer; and stops the Claude Code it runs.
     issues: Notify,
     issue_stop: Notify,
+    /// Claude Code runs with it, one at a time on the machine; the first to
+    /// wait goes first. An upgrade of bana takes it too.
+    turn: Arc<Semaphore>,
     stop: tokio::sync::watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// daemon.lock, locked while this daemon runs ([`claim`]).
@@ -1098,6 +1101,7 @@ impl Daemon {
             settings,
             Arc::new(Notify::new()),
             tokio::sync::watch::Sender::new(0),
+            Arc::new(Semaphore::new(1)),
             Duration::ZERO,
         )
         .await?;
@@ -1111,11 +1115,13 @@ impl Daemon {
 
     /// As [`Self::start`], but with no runner of its own: the registry's
     /// runs its builds ([`Self::next_build`]), and `run` wakes it. `changed`
-    /// counts its summaries; its first fetch waits `first_poll`.
+    /// counts its summaries; `turn` is the machine's one Claude Code at a time;
+    /// its first fetch waits `first_poll`.
     pub async fn start_in(
         settings: Settings,
         run: Arc<Notify>,
         changed: tokio::sync::watch::Sender<u64>,
+        turn: Arc<Semaphore>,
         first_poll: Duration,
     ) -> Result<Self, String> {
         let dir = settings.dir.clone();
@@ -1230,6 +1236,7 @@ impl Daemon {
             rounds: tokio::sync::watch::Sender::new(0),
             seed: Notify::new(),
             issues: Notify::new(),
+            turn,
             issue_stop: Notify::new(),
             stop,
             tasks: Mutex::new(Vec::new()),

@@ -13,8 +13,6 @@
 use super::*;
 use crate::issue::{self, Asked, Ended, Issue, Ready, State as Work};
 
-/// One Claude Code at a time, whatever the project; the first to wait goes first.
-static TURN: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 /// The longest a run may take: its turns and budget end it long before.
 const RUN_MAX: Duration = Duration::from_secs(3 * 3600);
 /// Where Claude Code's installers put it, when it is not on the daemon's PATH.
@@ -246,7 +244,7 @@ impl Shared {
                 }
             };
             let _turn = tokio::select! {
-                turn = TURN.acquire() => turn,
+                turn = self.turn.acquire() => turn,
                 _ = stop.changed() => return,
             };
             self.work_on(next.number, &mut stop).await;

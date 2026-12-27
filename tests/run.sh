@@ -759,7 +759,7 @@ json.dump({"number": 12, "title": "Say \"hi\"", "state": "done", "session": "5e5
   bash "$bana" fix list >"$T/out" 2>&1 || true
   check "fix list: an issue's, by its name and title" has "$T/out" '(issue #12: Say "hi")'
   bash "$bana" fix open issue-12 >"$T/out" 2>&1 || true
-  check "fix open issue-12: its session, in Claude Desktop" same "$(tr '\n' ' ' <"$FAKE_STATE/claude.args" 2>/dev/null)" \
+  check "fix open issue-12: its session, in Claude Desktop" same "$(tr '\0' ' ' <"$FAKE_STATE/claude.args" 2>/dev/null)" \
     "--desktop --resume 5e55-10n "
   bash "$bana" fix open "$x1" >"$T/out" 2>&1 || true
   check "fix open: a failure's fix has no session of bana's" has "$T/out" "bana fix open is for an issue's session"
