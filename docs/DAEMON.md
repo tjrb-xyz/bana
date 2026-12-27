@@ -602,7 +602,7 @@ On loopback, behind the token in `~/.bana/manager-token` but for the health:
 | `GET /ci/v1/projects` | a line a project: `{prefix, repo, checkout, paused, error, queue, running, last}` |
 | `POST /ci/v1/projects` | read the projects' settings again (`bana add`, `remove`, `pause` and `resume` send it): start the new ones, start the changed ones again, drop the removed ones; the same answer |
 | `/ci/v1/p/<prefix>/…` | the project's routes: `local`, `builds…`, `fixes…`, `releases…`, `daemon` (`{paused}`), `daemon/poll`, `queue/clear`, and the runner pool's. 404 for a project not added, 503 for one the daemon cannot start |
-| `POST /ci/v1/p/<prefix>/builds` | *Run now*: `{ref, tier, job}`, `job` optional (a workflow job id: that job and the jobs it needs); `{build}`, or 400 |
+| `POST /ci/v1/p/<prefix>/builds` | *Run now*: `{ref, tier, job}`, `job` optional (a workflow job id: that job and the jobs it needs); `{build}`; 400 for a ref, tier or job it refuses, 422 for a body of any other shape (an unknown key, a `job` list) |
 
 The push hook posts `/ci/v1/p/<prefix>/daemon/poll`, with the port from `~/.bana/daemon.d/settings`.
 

@@ -437,7 +437,7 @@ bana split off                   # undo: the deploy key first; the repository st
 | On | `bana up` makes | Labels |
 |---|---|---|
 | a Mac | a macOS runner as a LaunchAgent, so it runs in your login session: real CoreAudio, real USB devices | `<prefix>-macos`, `osx-arm64` |
-| a Mac | Linux runners in two OrbStack machines: `bana` on the Mac's CPU, `bana-x64` (x86_64 through Rosetta) | `<prefix>-linux`, `linux-arm64` or `linux-x64` |
+| a Mac | Linux runners in two OrbStack machines: `bana` on the Mac's CPU, `bana-x64` (x86_64 through Rosetta) | `<prefix>-linux`, `<prefix>-systemd`, `linux-arm64` or `linux-x64` |
 | Linux | Linux runners as systemd services (a Proxmox VM or container, any Debian/Ubuntu) | `<prefix>-linux`, `<prefix>-systemd`, `linux-<cpu>` |
 
 Every runner also gets `self-hosted` and the machine's name, plus any `--label`. A machine with USB audio devices
@@ -465,7 +465,7 @@ evaluate every job's `runs-on` (matrix entries one by one) and
 says where each would run: here, under `bana ci` and the daemon, and in a pool of `bana up` runners. The
 workflow is bana.conf's `workflow`, else `ci.yml`, else the only one with `workflow_dispatch`. A job whose
 `runs-on` or matrix reads `needs.` is decided at run time. A label
-bana does not know is asked about on a terminal (`linux`, `mac`, `skip` or an image) and becomes an
+bana does not know is asked about on a terminal (`linux`, `mac`, `systemd`, `skip` or an image) and becomes an
 `act.platform.*` key; without a terminal it is proposed as `skip unknown label`. Notes follow, with the file and
 line: a matrix whose entries go to different places here, a step that needs systemd on a job not on `<prefix>-systemd`, a job that needs a systemd job (not run here), a CPU a container cannot give, `$RUNNER_ENVIRONMENT`
 in a script, a checkout `ref:`.
@@ -618,10 +618,13 @@ make its installer per-user, with `install-hook.sh` (shipped in each archive) as
 audio devices with sudo.
 
 On a Mac, `bana add --check` finds a place for every job of it, and still exits 1: `package`'s matrix splits
-over machines (the Linux targets in containers, `osx-arm64` on the Mac itself), and act runs every Linux
-container at one CPU, so a run there builds only the arm64 targets. `background-linux`, which needs systemd,
-runs on `example-systemd`, in a systemd container under bana ci. Its notes name `package`, which needs
-`background-linux` and so is not run here, and a `$RUNNER_ENVIRONMENT` check in a script.
+over machines (the Linux targets in containers, `osx-arm64` on the Mac itself). `background-linux`, which needs
+systemd, runs on `example-systemd`, in a systemd container under bana ci. Its notes name `package`, which needs
+`background-linux` and so is not run under bana (act runs a job with the jobs it needs), and a
+`$RUNNER_ENVIRONMENT` check in a script. So as it is, the daemon's builds of the example make no package
+archives, and a release build has no files to offer; with `background-linux` dropped from `package`'s needs,
+`package` runs under bana, and act runs every Linux container at one CPU, so a run there builds only the arm64
+targets.
 
 ### CI on push for the example
 
@@ -668,7 +671,8 @@ git push                                     # 🧱 4m in the menu bar, then ban
 A pull request's checks then show `bana` and `bana/<job>` from the MacBook. A nightly runs from the page:
 *Run now*, a branch at `nightly`, which posts `bana nightly`.
 
-Its first release, as a prerelease to try the whole path once:
+Its first release, as a prerelease to try the whole path once (with `background-linux` dropped from `package`'s
+`needs:` first: else the release build makes no files, and bana does not ask):
 
 ```sh
 gh auth refresh -h github.com -s workflow
@@ -688,9 +692,10 @@ pushes. The workflow stays as it is. Its jobs run on
     runs-on: ${{ fromJSON(vars.EXAMPLE_RUNNER_LINUX || '["self-hosted","example-linux"]') }}
 ```
 
-and `[self-hosted, example-macos]` likewise, and packaging per CPU on `[self-hosted, example-linux, linux-x64]`
-and so on: bana makes the same labels. `EXAMPLE_RUNNER_LINUX` and `EXAMPLE_RUNNER_MACOS` (JSON label lists)
-send the jobs elsewhere without a change to the workflow.
+and `[self-hosted, example-macos]` and `[self-hosted, example-systemd]` (`background-linux`) likewise, and
+packaging per CPU on `[self-hosted, example-linux, linux-x64]` and so on: bana makes the same labels.
+`EXAMPLE_RUNNER_LINUX`, `EXAMPLE_RUNNER_MACOS` and `EXAMPLE_RUNNER_SYSTEMD` (JSON label lists) send the jobs
+elsewhere without a change to the workflow.
 
 ## Commands
 

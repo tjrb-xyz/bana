@@ -160,8 +160,8 @@ variable, read-only, and refuses `--privileged`, `--cap-add`, a Docker socket, `
 network, `--cgroupns=host`, `unconfined`, and `--security-opt` or `--cgroupns` anywhere else; `split_sysd_image`
 must be pinned by digest. A systemd job's act runs beside the job's code, which can write lines in act's shape
 into its output: the console and the summary print only ids, act's own words for results (else `?`) and whole
-seconds, and a line of another shape prints nothing. On cgroup v1
-(not GitHub's runners), root in the container can raise limits on its own cgroup: limits bana does not set.
+seconds, and a line of another shape prints nothing. On cgroup v1 (not GitHub's runners), root in the container
+can raise limits on its own cgroup: limits bana does not set.
 
 The daemon dispatches the run on the public repository's default branch, after checking `bana.yml` at that
 branch's head, with a fresh nonce, and takes only the run named `bana <build> <nonce>`, made since, by that
@@ -308,8 +308,10 @@ scratch pair of repositories (a private one with a small workflow, and `bana spl
 2. The fetch: GitHub serves a commit by sha to a read-only deploy key (`git fetch --depth 1 … SHA`), and the
    pinned host key (`split_host_key` in lib/split.sh) is GitHub's ed25519 key in
    [GitHub's SSH key fingerprints](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints).
-3. The pins in lib/split.sh: act's version and its `act_Linux_x86_64.tar.gz` sha256 (the release's
-   `checksums.txt`), and actions/upload-artifact's commit for its tag.
+3. The pins in lib/split.sh: act's version, and the sha256 of its `act_Linux_x86_64.tar.gz`
+   (`split_act_sha256`: the runner's, and a systemd container's on x86_64) and of its `act_Linux_arm64.tar.gz`
+   (`split_act_sha256_arm64`: a systemd container's on Apple silicon), from the release's `checksums.txt`; and
+   actions/upload-artifact's commit for its tag.
 4. The seal: macOS's LibreSSL and the runner's OpenSSL 3 agree on `openssl enc -aes-256-cbc -pbkdf2 -iter
    100000` and `openssl pkeyutl -pkeyopt rsa_padding_mode:oaep` (a run sealed there opens here).
 5. The REST endpoints the wizard uses and `bana split check` reads: deploy keys (`repos/O/R/keys`),
