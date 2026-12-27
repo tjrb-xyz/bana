@@ -1336,6 +1336,7 @@ daemon.poll = 30
 daemon.timeout = 120
 daemon.supersede = queued
 daemon.token = gh
+daemon.label = bana
 fix.rounds = 5
 fix.token = none
 path = $HOME/.cargo/bin:$PATH
@@ -1432,6 +1433,90 @@ check "list: and their pause" grep -qE "^two +acme/two +down, paused " "$T/out"
 check "list: says the daemon is down" has "$T/out" "(The daemon does not answer on port 8471: bana daemon install starts it.)"
 touch "$FAKE_STATE/launchd-xyz.tjrb.bana"
 
+# bana queue: the machine's queue, and what joins it.
+q_ago() { echo $(($(date +%s) - $1)); }
+cat >"$FAKE_STATE/queue-all-queue.json" <<JSON
+[
+{"asked":null,"id":12,"prefix":"wid","queued_at":$(q_ago 300),"ref":"refs/heads/main","sha":"1a2b3c4d5e","state":"running","tier":"quick","trigger":"push","waiting":null},
+{"asked":"#7","id":3,"prefix":"two","queued_at":$(q_ago 7300),"ref":"feature/a","sha":"2b3c4d5e6f","state":"queued","tier":"nightly","trigger":"queue","waiting":"after wid #12"},
+{"asked":"Claude","id":13,"prefix":"wid","queued_at":$(q_ago 200000),"ref":"side","sha":"3c4d5e6f7a","state":"queued","tier":"","trigger":"queue","waiting":null},
+{"id":14,"prefix":"wid","queued_at":$(q_ago 100),"ref":"other","sha":"4d5e6f7a8b","state":"held","tier":"quick","trigger":"push","waiting":"paused"}
+]
+JSON
+: >"$FAKE_LOG"
+(cd "$HOME" && bash "$bana" queue) >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue: what runs and waits, of every project, in order" same "$(tr -s ' ' <"$T/out")" \
+  "PROJECT BUILD REF COMMIT TIER WHY QUEUED STATE
+wid #12 main 1a2b3c4 quick push 5 min running
+two #3 feature/a 2b3c4d5 nightly label on #7 2 h after wid #12
+wid #13 side 3c4d5e6 - added by Claude 2 days waits
+wid #14 other 4d5e6f7 quick push 1 min paused"
+check "queue: the token goes on stdin" same "$(cat "$FAKE_STATE/curl.stdin")" "Authorization: Bearer 0123456789abcdef0123"
+rm "$FAKE_STATE/queue-all-queue.json"
+bash "$bana" queue >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue: empty" same "$(cat "$T/out")" "Nothing runs or waits. bana queue pending lists what was never built."
+
+q_sha=$(git rev-parse HEAD) q_br=$(git symbolic-ref --short HEAD)
+printf '{"already":false,"build":15,"paused":false,"ref":"refs/heads/%s","sha":"%s","tier":"quick"}\n' "$q_br" "$q_sha" >"$FAKE_STATE/queue-wid-queue.json"
+: >"$FAKE_LOG"
+bash "$bana" queue add >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue add: the branch checked out here" has "$FAKE_LOG" \
+  "-X POST -H Content-Type: application/json --data {\"ref\":\"$q_br\"} http://127.0.0.1:8471/ci/v1/p/wid/queue"
+check "queue add: says its build" same "$(sed 's/\x1b\[[0-9;]*m//g' "$T/out")" "wid: $q_br ${q_sha:0:7} (quick) is queued: #15"
+printf '{"already":true,"build":15,"paused":true,"ref":"refs/heads/%s","sha":"5e6f7a8b9c","tier":"quick"}\n' "$q_br" >"$FAKE_STATE/queue-wid-queue.json"
+bash "$bana" queue add >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue add: one that waits already" has "$T/out" "wid: $q_br 5e6f7a8 (quick) waits or runs already: #15"
+check "queue add: the checkout is not what GitHub has" has "$T/out" "your checkout is at ${q_sha:0:7}. A push builds by itself."
+check "queue add: a paused project" has "$T/out" "wid is paused: bana resume wid lets it build"
+: >"$FAKE_LOG"
+bash "$bana" queue add feature/a nightly -p two >"$T/out" 2>&1 || true
+check "queue add: a branch, a tier and a project" has "$FAKE_LOG" "--data {\"ref\":\"feature/a\",\"tier\":\"nightly\"} http://127.0.0.1:8471/ci/v1/p/two/queue"
+bash "$bana" queue add -p two >"$T/out" 2>&1 || true
+check "queue add: another project needs its branch named" has "$T/out" "Which branch of two?"
+bash "$bana" queue add 'a"b' >"$T/out" 2>&1 || true
+check "queue add: a branch no build can have" has "$T/out" 'Not a branch bana can build: a"b'
+echo '{"error":"no branch or tag nope on acme/widget: push it first"}' >"$FAKE_STATE/queue-wid-queue.json"
+echo 409 >"$FAKE_STATE/queue-wid-queue.code"
+if bash "$bana" queue add nope >"$T/out" 2>&1; then r=0; else r=$?; fi
+check "queue add: refused, and why" has "$T/out" "wid: no branch or tag nope on acme/widget: push it first"
+check "queue add: refused is a failure" same "$r" 1
+echo 404 >"$FAKE_STATE/queue-wid-queue.code"
+bash "$bana" queue add nope >"$T/out" 2>&1 || true
+check "queue add: a daemon from before this" has "$T/out" "The daemon runs an older bana, without this: bana daemon install"
+rm "$FAKE_STATE"/queue-wid-queue.*
+
+printf '[\n{"at":%s,"ref":"refs/heads/old","sha":"6f7a8b9c0d","tier":"quick"},\n{"at":%s,"ref":"refs/heads/new","sha":"7a8b9c0d1e","tier":"quick"}\n]\n' \
+  "$(q_ago 400000)" "$(q_ago 8000)" >"$FAKE_STATE/queue-wid-pending.json"
+: >"$FAKE_LOG"
+bash "$bana" queue pending >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue pending: every project's, the oldest first" same "$(tr -s ' ' <"$T/out")" \
+  "PROJECT BRANCH COMMIT TIER COMMITTED
+wid old 6f7a8b9 quick 4 days
+wid new 7a8b9c0 quick 2 h
+bana queue all queues them."
+check "queue pending: queues nothing" lacks "$FAKE_LOG" "POST"
+: >"$FAKE_LOG"
+bash "$bana" queue all >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue all: asks every project" same "$(grep -o 'POST .*/pending' "$FAKE_LOG" | grep -o '/p/[a-z]*/' | tr '\n' ' ')" "/p/two/ /p/wid/ "
+check "queue all: how many" has "$T/out" "Queued 2 (bana queue shows them; bana queue clear PROJECT takes them out)."
+: >"$FAKE_LOG"
+echo '{"error":"two: daemon.lock is busy"}' >"$FAKE_STATE/queue-two-pending.json"
+echo 503 >"$FAKE_STATE/queue-two-pending.code"
+if bash "$bana" queue all >"$T/out" 2>&1; then r=0; else r=$?; fi
+check "queue all: a project that could not start" has "$T/out" "two: two: daemon.lock is busy"
+check "queue all: the others go on, and it says so" same "$r $(grep -c "^wid " "$T/out")" "1 2"
+rm "$FAKE_STATE"/queue-two-pending.*
+: >"$FAKE_LOG"
+bash "$bana" queue all two >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue all PROJECT: only it" same "$(grep -c "/pending" "$FAKE_LOG") $(cat "$T/out")" "1 Nothing is pending: every branch bana builds was built, or waits."
+rm "$FAKE_STATE"/queue-wid-pending.json
+echo '{"cleared":3}' >"$FAKE_STATE/queue-two-clear.json"
+bash "$bana" queue clear two >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue clear PROJECT" has "$T/out" "two: 3 taken out of the queue"
+rm "$FAKE_STATE/queue-two-clear.json"
+bash "$bana" queue nope >"$T/out" 2>&1 || true
+check "queue: its usage" has "$T/out" "bana queue add [BRANCH] [TIER] [-p PROJECT]"
+
 # bana pause and resume: a flag file, read again by the daemon (or when it starts).
 : >"$FAKE_LOG"
 bash "$bana" pause >"$T/out" 2>&1 || { cat "$T/out"; false; }
@@ -1486,7 +1571,7 @@ check "daemon: bootstrap waits until launchd has let the old one go" \
 
 cat >"$FAKE_STATE/local.json" <<'JSON'
 {"repo":"acme/widget","prefix":"wid","machine":"mbp","now":1000,
- "watcher":{"fetched_at":980,"fetch_error":null,"paused":true,"docker":false,"lock_holder":null,"unposted":2,"post_error":"gh is signed out"},
+ "watcher":{"fetched_at":980,"fetch_error":null,"paused":true,"docker":false,"lock_holder":null,"unposted":2,"post_error":"gh is signed out","label_error":"bana stays on #7: gh is signed out"},
  "running":{"id":12,"ref":"main","sha":"abc","tier":"quick","trigger":"push","attempt":1,"state":"running","reason":null,
    "started_at":800,"ended_at":null,"elapsed":190,"description":"running on mbp: linux","jobs":[{"key":"linux","state":"running"}]},
  "queue":[{"id":13,"ref":"feat/x","sha":"def","tier":"quick","trigger":"push","queued_at":990,"waiting":null},{"id":14,"ref":"main"}],
@@ -1502,6 +1587,7 @@ check "daemon status: when it fetched" has "$T/out" "fetched 20 s ago"
 check "daemon status: paused" has "$T/out" "paused: automatic builds wait"
 check "daemon status: no Docker" has "$T/out" "Docker does not answer"
 check "daemon status: statuses not posted" has "$T/out" "statuses: gh is signed out (2 not posted)"
+check "daemon status: a label that stays" has "$T/out" "labels: bana stays on #7: gh is signed out"
 check "daemon status: the running build" has "$T/out" "running: #12 main (quick, 3 min): running on mbp: linux"
 check "daemon status: the queue" has "$T/out" "queued: 2 (next: #13 feat/x)"
 check "daemon status: the last build" has "$T/out" "last: #11 main failure: failed on mbp: mac (test)"
@@ -1732,6 +1818,8 @@ check "doctor: and nothing added" test ! -e "$d/daemon/settings" -a ! -e "$d/src
 git checkout -q .github/workflows/ci.yml
 BANA_DAEMON_POLL=5 bash "$bana" add </dev/null >"$T/out" 2>&1 || true
 check "add: checks daemon.poll" has "$T/out" "daemon.poll: seconds, at least 10"
+BANA_DAEMON_LABEL='please build' bash "$bana" add </dev/null >"$T/out" 2>&1 || true
+check "add: checks daemon.label" has "$T/out" "daemon.label: a word"
 BANA_DAEMON_TIER=weekly bash "$bana" add </dev/null >"$T/out" 2>&1 || true
 check "add: checks daemon.tier" has "$T/out" "daemon.tier: one of quick nightly release"
 BANA_FIX_ROUNDS=0 bash "$bana" add </dev/null >"$T/out" 2>&1 || true
@@ -1749,6 +1837,7 @@ check "settings: daemon.poll" has "$T/out" "daemon.poll = 30"
 check "settings: daemon.timeout" has "$T/out" "daemon.timeout = 120"
 check "settings: daemon.supersede" has "$T/out" "daemon.supersede = queued"
 check "settings: daemon.token" has "$T/out" "daemon.token = gh"
+check "settings: daemon.label" has "$T/out" "daemon.label = bana"
 check "settings: fix.*, with their defaults" same "$(grep '^fix\.' "$T/out" | tr '\n' ' ')" \
   "fix.rounds = 5 fix.token = none fix.allow =  fix.turns = 60 fix.budget_usd = 5 "
 check "bana init is said only where it points to bana add" same "$(grep -rn 'bana init' "$here/../bin" "$here/../lib" \

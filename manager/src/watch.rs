@@ -19,7 +19,9 @@
 //!    always runs: its build is the release, even of a commit built already.
 //!
 //! The rules come from the daemon's install snapshot, never from the pushed
-//! commit. The first start only records the heads: nothing is built.
+//! commit. The first start only records the heads: nothing is built. The
+//! branches nobody built, those included, are [`pending`]: `bana queue all`
+//! queues them.
 
 use crate::actlog::{BuildState, QueuedView};
 use serde::{Deserialize, Serialize};
@@ -303,6 +305,9 @@ pub fn has_skip_marker(message: &str) -> bool {
 pub enum Trigger {
     #[default]
     Push,
+    /// Added at the back of the queue: `bana queue add`, Claude's
+    /// `queue_build`, or a label on a pull request ([`Request::asked`]).
+    Queue,
     /// Run now, from the page.
     Manual,
     /// Again, with the same commit, tier and before as an earlier build.
@@ -319,6 +324,7 @@ impl Trigger {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Push => "push",
+            Self::Queue => "queue",
             Self::Manual => "manual",
             Self::Rerun => "rerun",
             Self::Retry => "retry",
@@ -355,9 +361,35 @@ pub struct Request {
     pub job: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub round: Option<u32>,
+    /// Who added it to the queue, when not the owner here: `Claude`, or `#12`,
+    /// the pull request whose label asked for it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    /// That label, until GitHub says it is off the pull request: while it is
+    /// set, the label asks for nothing more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
 }
 
 impl Request {
+    /// Its place in the machine's one queue, the lowest first: a fix's
+    /// rounds, then what was asked to run now (and a build a restart cut
+    /// short), then the rest; each first in, first out.
+    pub fn place(&self) -> (u8, i64) {
+        let rank = match self.trigger {
+            _ if self.is_fix() => 0,
+            Trigger::Push | Trigger::Queue => 2,
+            _ => 1,
+        };
+        (rank, self.queued_at)
+    }
+
+    /// Whether it waits while the owner has paused automatic builds: a push,
+    /// a build added to the queue, and a retry of either.
+    pub fn is_held_by_pause(&self) -> bool {
+        !self.is_fix() && !matches!(self.trigger, Trigger::Manual | Trigger::Rerun)
+    }
+
     /// A push build whose commit was built while it waited (from another
     /// ref): it is dropped when its turn comes, as it would not be queued now.
     /// A tag's never is.
@@ -380,6 +412,7 @@ impl Request {
             sha: self.sha.clone(),
             tier: self.tier.clone(),
             trigger: self.trigger.as_str().to_string(),
+            asked: self.asked.clone(),
             queued_at: self.queued_at,
             waiting,
         }
@@ -544,6 +577,70 @@ pub fn decide(
         out.push(match replaced {
             Some(q) => Action::Replace { id: q.id, sha },
             None => Action::Enqueue { git_ref, sha, tier },
+        });
+    }
+    out
+}
+
+/// What the daemon lists branches with for [`pending`], the oldest head
+/// first: `git for-each-ref --sort=committerdate --format=<this>
+/// refs/remotes/origin`.
+pub const BRANCHES_FORMAT: &str = "%(refname) %(objectname) %(committerdate:unix) %(symref)";
+
+/// A branch whose head waits for its first build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Pending {
+    #[serde(rename = "ref")]
+    pub git_ref: String,
+    pub sha: String,
+    pub tier: String,
+    /// When its head was committed (Unix seconds).
+    pub at: i64,
+}
+
+/// The branches whose heads a push would build and nobody did, in `listing`'s
+/// order ([`BRANCHES_FORMAT`]): those the rules take, but not one merged into
+/// the default branch (`merged`: `git for-each-ref --merged`, refnames), one
+/// built already at its tier, or one in `queue` (what waits, and what runs).
+/// Two branches at one commit are one build. Tags are left out, as a tag's
+/// build is its release. The caller still reads each head, for a skip marker
+/// and its workflow.
+pub fn pending(
+    listing: &str,
+    merged: &str,
+    default: &str,
+    rules: &Rules,
+    built: &Built,
+    queue: &[Request],
+) -> Vec<Pending> {
+    let merged: BTreeSet<&str> = merged.lines().map(str::trim).collect();
+    let mut out: Vec<Pending> = Vec::new();
+    for line in listing.lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        let [full, sha, at, symref] = f[..] else {
+            continue;
+        };
+        let Some(branch) = full.strip_prefix("refs/remotes/origin/") else {
+            continue;
+        };
+        if !symref.is_empty() || !is_sha(sha) || (branch != default && merged.contains(full)) {
+            continue;
+        }
+        let git_ref = format!("refs/heads/{branch}");
+        let Some(tier) = rules.tier_for(&git_ref).map(String::from) else {
+            continue;
+        };
+        let queued = queue
+            .iter()
+            .any(|q| !q.is_fix() && q.sha == sha && q.tier == tier);
+        if queued || built.contains(sha, &tier) || out.iter().any(|p| p.sha == sha) {
+            continue;
+        }
+        out.push(Pending {
+            git_ref,
+            sha: sha.to_string(),
+            tier,
+            at: at.parse().unwrap_or(0),
         });
     }
     out
@@ -1768,6 +1865,7 @@ not a ref line
         );
         for t in [
             Trigger::Push,
+            Trigger::Queue,
             Trigger::Manual,
             Trigger::Rerun,
             Trigger::Retry,
@@ -1775,5 +1873,91 @@ not a ref line
         ] {
             assert_eq!(serde_json::to_value(t).unwrap(), t.as_str());
         }
+    }
+
+    #[test]
+    fn a_build_has_one_place_in_line() {
+        let at = |trigger, queued_at| Request {
+            queued_at,
+            fix: (trigger == Trigger::Fix).then(|| "aaaaaaa".into()),
+            ..request(1, trigger, "main", A, "quick")
+        };
+        let mut line = [
+            at(Trigger::Push, 30),
+            at(Trigger::Queue, 20),
+            at(Trigger::Retry, 45),
+            at(Trigger::Push, 10),
+            at(Trigger::Manual, 50),
+            at(Trigger::Fix, 60),
+            at(Trigger::Rerun, 40),
+        ];
+        line.sort_by_key(Request::place);
+        assert_eq!(
+            line.each_ref().map(|r| r.queued_at),
+            [60, 40, 45, 50, 10, 20, 30]
+        );
+        let held: Vec<&str> = line
+            .iter()
+            .filter(|r| r.is_held_by_pause())
+            .map(|r| r.trigger.as_str())
+            .collect();
+        assert_eq!(held, ["retry", "push", "queue", "push"]);
+    }
+
+    #[test]
+    fn pending_is_what_a_push_would_build_and_nobody_did() {
+        let origin = |b: &str| format!("refs/remotes/origin/{b}");
+        // One a line: the branch, its head and when that was committed.
+        let listing = [
+            ("done", E, 1),
+            ("old", A, 2),
+            ("same", A, 2),
+            ("dependabot/x", B, 3),
+            ("main", C, 4),
+            ("built", D, 5),
+            ("new", B, 6),
+        ]
+        .map(|(b, sha, at)| format!("{} {sha} {at} ", origin(b)))
+        .join("\n");
+        let listing = format!(
+            "{} {C} 4 refs/remotes/origin/main\nnonsense\n{listing}\n",
+            origin("HEAD")
+        );
+        let merged = [origin("main"), origin("done")].join("\n");
+        let mut built = Built::default();
+        built.add(D, "quick", BuildState::Success);
+        let find = |built: &Built, queue: &[Request]| -> Vec<(String, i64)> {
+            pending(&listing, &merged, "main", &rules(), built, queue)
+                .into_iter()
+                .map(|p| {
+                    assert_eq!(p.tier, "quick");
+                    (short_ref(&p.git_ref).to_string(), p.at)
+                })
+                .collect()
+        };
+        let row = |b: &str, at: i64| (b.to_string(), at);
+        assert_eq!(
+            find(&built, &[]),
+            [row("old", 2), row("main", 4), row("new", 6)]
+        );
+        // Queued or running at that tier is not pending; at another, or a
+        // fix's round, it is.
+        let queue = [
+            request(1, Trigger::Push, "main", C, "quick"),
+            request(2, Trigger::Manual, "new", B, "nightly"),
+            Request {
+                fix: Some("aaaaaaa".into()),
+                ..request(3, Trigger::Fix, "old", A, "quick")
+            },
+        ];
+        assert_eq!(find(&built, &queue), [row("old", 2), row("new", 6)]);
+        // The default branch unknown: nothing is left out as merged.
+        let all = pending(&listing, "", "", &rules(), &built, &[]);
+        assert_eq!(all[0].git_ref, "refs/heads/done");
+        assert_eq!(all.len(), 4);
+        assert_eq!(
+            serde_json::to_value(&all[0]).unwrap(),
+            json!({"ref": "refs/heads/done", "sha": E, "tier": "quick", "at": 1})
+        );
     }
 }

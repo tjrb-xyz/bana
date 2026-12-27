@@ -845,6 +845,22 @@ pub fn parse_time(s: &str) -> Option<i64> {
     Some(days * 86_400 + h * 3600 + mi * 60 + sec - offset)
 }
 
+/// Unix seconds as GitHub's API takes a time: `2026-09-28T13:00:54Z`.
+pub fn utc(t: i64) -> String {
+    let (days, sec) = (t.div_euclid(86_400), t.rem_euclid(86_400));
+    // Hinnant's civil_from_days, parse_time's inverse.
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (d, mo) = (doy - (153 * mp + 2) / 5 + 1, (mp + 2) % 12 + 1);
+    let y = yoe + era * 400 + i64::from(mo <= 2);
+    let (h, mi, s) = (sec / 3600, sec % 3600 / 60, sec % 60);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
 /// Plain digits as a number (`str::parse` also takes a sign).
 fn digits(s: &str) -> Option<i64> {
     if s.is_empty() || !s.bytes().all(|c| c.is_ascii_digit()) {
@@ -910,6 +926,8 @@ pub struct Watcher {
     pub unposted: usize,
     /// Why the last post failed (`gh is signed out`).
     pub post_error: Option<String>,
+    /// Why the pull requests' labels could not be read, or taken off.
+    pub label_error: Option<String>,
 }
 
 /// A running or finished build, as the page and the menu bar show it.
@@ -920,8 +938,11 @@ pub struct BuildView {
     pub git_ref: String,
     pub sha: String,
     pub tier: String,
-    /// `push`, `manual`, `rerun` or `retry`.
+    /// `push`, `queue`, `manual`, `rerun`, `retry` or `fix`.
     pub trigger: String,
+    /// Who added it to the queue: `Claude`, or `#12` (a pull request's label).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
     pub attempt: u32,
     pub state: BuildState,
     pub reason: Option<String>,
@@ -988,6 +1009,9 @@ pub struct QueuedView {
     pub sha: String,
     pub tier: String,
     pub trigger: String,
+    /// Who added it to the queue: `Claude`, or `#12` (a pull request's label).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
     pub queued_at: i64,
     /// Why it waits, when not just for the running build: `paused`,
     /// `waiting for Docker`, `waiting for your bana ci`.
@@ -2196,6 +2220,10 @@ mod tests {
         ] {
             assert_eq!(parse_time(bad), None, "{bad}");
         }
+        for t in [0, 951_782_399, 951_868_800, 1_790_600_454, 4_107_542_399] {
+            assert_eq!(parse_time(&utc(t)), Some(t), "{}", utc(t));
+        }
+        assert_eq!(utc(951_868_800), "2000-03-01T00:00:00Z");
         for (secs, text) in [
             (-3, "0s"),
             (0, "0s"),

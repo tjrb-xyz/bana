@@ -504,6 +504,7 @@ pub fn daemon_router(r: Arc<Registry>, access: Arc<Access>) -> Router {
     let api = Router::new()
         .route("/health", get(daemon_health))
         .route("/projects", get(projects).post(rescan))
+        .route("/queue", get(machine_queue))
         .route("/p/{prefix}/local", get(project_local))
         .route("/p/{prefix}/{*rest}", any(forward))
         .with_state(r);
@@ -573,6 +574,11 @@ fn rows(rows: Vec<Value>) -> Response {
 /// Each project: its repo, checkout, pause, error, queue, running and last build.
 async fn projects(State(r): R) -> Response {
     rows(r.rows())
+}
+
+/// The machine's one queue, in the order it runs ([`Registry::queue`]).
+async fn machine_queue(State(r): R) -> Response {
+    rows(r.queue())
 }
 
 /// Reads the projects' files again (bana add, remove, pause and resume),
@@ -658,7 +664,9 @@ fn local_routes(d: Daemon) -> Router {
         .route("/fixes/{fix}/forget", post(forget_fix))
         .route("/daemon", post(set_daemon))
         .route("/daemon/poll", post(poll))
+        .route("/queue", post(queue_build))
         .route("/queue/clear", post(clear_queue))
+        .route("/pending", get(pending).post(queue_pending))
         .route("/releases", get(releases))
         .route("/releases/{tag}", get(release_state))
         .route("/releases/{tag}/notes", put(release_notes))
@@ -890,6 +898,65 @@ async fn run_now(State(d): D, Json(b): Json<RunNow>) -> Response {
     match d.run_now(&b.git_ref, &b.tier) {
         Ok(id) => Json(json!({ "build": id })).into_response(),
         Err(e) => err(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct QueueBuild {
+    #[serde(rename = "ref")]
+    git_ref: String,
+    /// None: the tier its pushes run.
+    tier: Option<String>,
+    /// Claude's `queue_build` asks: only a branch the rules take.
+    #[serde(default)]
+    claude: bool,
+}
+
+/// A build at the back of the queue, of the ref's head on GitHub now.
+async fn queue_build(State(d): D, Json(b): Json<QueueBuild>) -> Response {
+    if !valid_ref(&b.git_ref) {
+        return err(StatusCode::BAD_REQUEST, "ref: a branch or tag name");
+    }
+    let tier = b.tier.as_deref().filter(|t| !t.is_empty());
+    if tier.is_some_and(|t| !valid_tier(t)) {
+        return err(StatusCode::BAD_REQUEST, "tier: a word from the settings");
+    }
+    let asked = b.claude.then_some("Claude");
+    match d.queue_build(&b.git_ref, tier, asked).await {
+        Ok((id, already)) => {
+            let r = d.request(id).unwrap_or_default();
+            Json(json!({
+                "build": id, "ref": r.git_ref, "sha": r.sha, "tier": r.tier,
+                "already": already, "paused": d.paused(),
+            }))
+            .into_response()
+        }
+        Err(e) => err(StatusCode::CONFLICT, e),
+    }
+}
+
+/// The branches nobody built ([`Daemon::pending`]), one a line.
+async fn pending(State(d): D) -> Response {
+    match d.pending().await {
+        Ok(p) => rows(p.iter().map(|p| json!(p)).collect()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// Queues them: each with its build, one a line.
+async fn queue_pending(State(d): D) -> Response {
+    match d.queue_pending().await {
+        Ok(all) => rows(
+            all.iter()
+                .map(|(id, p)| {
+                    let mut v = json!(p);
+                    v["build"] = json!(id);
+                    v
+                })
+                .collect(),
+        ),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
     }
 }
 
@@ -1904,7 +1971,11 @@ esac"#,
             ("POST", "/ci/v1/p/p/fixes/abcd123/forget"),
             ("POST", "/ci/v1/p/p/daemon"),
             ("POST", "/ci/v1/p/p/daemon/poll"),
+            ("GET", "/ci/v1/queue"),
+            ("POST", "/ci/v1/p/p/queue"),
             ("POST", "/ci/v1/p/p/queue/clear"),
+            ("GET", "/ci/v1/p/p/pending"),
+            ("POST", "/ci/v1/p/p/pending"),
             ("GET", "/ci/v1/p/p/releases"),
             ("GET", "/ci/v1/p/p/releases/v0.1.0"),
             ("PUT", "/ci/v1/p/p/releases/v0.1.0/notes"),
@@ -2008,6 +2079,72 @@ esac"#,
         }
         let (code, v) = post("/ci/v1/p/p/queue/clear", None).await;
         assert_eq!((code, &v["cleared"]), (200, &json!(2)), "{v}");
+
+        // Added at the back, once; main is pending until then.
+        let (code, v) = call(&app, "GET", "/ci/v1/p/p/pending", None, true).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(
+            (&v[0]["ref"], &v[0]["tier"], &v[1]),
+            (&json!("refs/heads/main"), &json!("quick"), &Value::Null),
+            "{v}"
+        );
+        for (body, why) in [
+            (json!({"ref": "--help"}), "ref"),
+            (json!({"ref": "main", "tier": "a b"}), "tier"),
+        ] {
+            let (code, v) = post("/ci/v1/p/p/queue", Some(body)).await;
+            assert_eq!(code, 400, "{v}");
+            assert!(v["error"].as_str().unwrap().contains(why), "{v}");
+        }
+        let (code, v) = post("/ci/v1/p/p/queue", Some(json!({"ref": "nope"}))).await;
+        assert_eq!(code, 409, "{v}");
+        assert!(v["error"].as_str().unwrap().contains("push it first"));
+        let mut ids = Vec::new();
+        for already in [false, true] {
+            let body = json!({"ref": "main", "claude": true});
+            let (code, v) = post("/ci/v1/p/p/queue", Some(body)).await;
+            assert_eq!(code, 200, "{v}");
+            assert_eq!(
+                (&v["ref"], &v["tier"], &v["already"], &v["paused"]),
+                (
+                    &json!("refs/heads/main"),
+                    &json!("quick"),
+                    &json!(already),
+                    &json!(true)
+                ),
+                "{v}"
+            );
+            ids.push(v["build"].as_u64().unwrap());
+        }
+        assert_eq!(ids[0], ids[1]);
+        let (_, q) = call(&app, "GET", "/ci/v1/queue", None, true).await;
+        assert_eq!(
+            (
+                &q[0]["prefix"],
+                &q[0]["id"],
+                &q[0]["state"],
+                &q[0]["asked"],
+                &q[0]["trigger"]
+            ),
+            (
+                &json!("p"),
+                &json!(ids[0]),
+                &json!("held"),
+                &json!("Claude"),
+                &json!("queue")
+            ),
+            "{q}"
+        );
+        // What waits is not pending; cleared, it is again, and queued as a push.
+        let (code, v) = post("/ci/v1/p/p/pending", None).await;
+        assert_eq!((code, v), (200, json!([])));
+        post("/ci/v1/p/p/queue/clear", None).await;
+        let (code, v) = post("/ci/v1/p/p/pending", None).await;
+        assert_eq!(code, 200, "{v}");
+        assert_eq!(v[0]["build"], json!(ids[0] + 1), "{v}");
+        let (_, l) = call(&app, "GET", "/ci/v1/p/p/local", None, true).await;
+        assert_eq!(l["queue"][0]["trigger"], "push", "{l}");
+        post("/ci/v1/p/p/queue/clear", None).await;
 
         // A push of a two-entry matrix, built once resumed.
         p.commit("matrix", "two entries");

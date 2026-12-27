@@ -412,6 +412,7 @@ d_write_project() { # ROOT
   [[ $(daemon_conf daemon.timeout) =~ ^[1-9][0-9]*s?$ ]] || die "daemon.timeout: minutes (or seconds, as 90s)"
   case $(daemon_conf daemon.supersede) in queued | running) ;; *) die "daemon.supersede: queued or running" ;; esac
   case $(daemon_conf daemon.token) in gh | none) ;; *) die "daemon.token: gh or none" ;; esac
+  [[ $(daemon_conf daemon.label) =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "daemon.label: a word (letters, digits, _ and -), or none"
   # A fix's rounds (run_jobs): how many, and their GITHUB_TOKEN (none: act runs offline).
   v=$(conf fix.rounds 5)
   if ! [[ $v =~ ^[0-9]+$ ]] || ((v < 1 || v > 100)); then die "fix.rounds: a number from 1 to 100, not '$v'"; fi
@@ -424,7 +425,7 @@ d_write_project() { # ROOT
     echo "tiers = $tiers"
     echo "tier_input = $(conf tier_input tier)"
     for k in daemon.branches daemon.tags daemon.tier daemon.tag_tier daemon.poll daemon.timeout \
-      daemon.supersede daemon.token; do
+      daemon.supersede daemon.token daemon.label; do
       v=$(daemon_conf "$k")
       echo "$k =${v:+ $v}"
     done
@@ -950,6 +951,8 @@ d_status_project() { # PORT PROJECT
   [[ -z $v || $v == null ]] || echo "  act is busy with $v"
   v=$(d_val "$flat" watcher.post_error)
   [[ -z $v || $v == null ]] || echo "  statuses: $v ($(d_val "$flat" watcher.unposted) not posted)"
+  v=$(d_val "$flat" watcher.label_error)
+  [[ -z $v || $v == null ]] || echo "  labels: $v"
   v=$(d_val "$flat" running.id)
   if [[ -n $v ]]; then
     echo "  running: #$v $(d_val "$flat" running.ref) ($(d_val "$flat" running.tier), $(d_ago "$(d_val "$flat" running.elapsed)")): $(d_text "$flat" running.description)"
@@ -1040,15 +1043,18 @@ daemon_list() {
   if h=$(d_health "$(d_port)") && d_is_ours "$h"; then d_list 1; else h='' && d_list ''; fi
   d_latest_line "$h"
 }
+# Tab-separated lines, in columns.
+d_table() {
+  awk -F'\t' '{ for (k = 1; k <= NF; k++) { c[NR, k] = $k; if (length($k) > w[k]) w[k] = length($k) } n = NF }
+    END { for (i = 1; i <= NR; i++) { line = ""; for (k = 1; k < n; k++) line = line sprintf("%-" w[k] "s  ", c[i, k]); print line c[i, n] } }'
+}
 d_list() { # UP
   local up=$1 rows
   rows=$(d_list_rows "$up") || rows=''
   if [[ -z $rows ]]; then
     echo "No projects yet: bana add, in a project's checkout, adds one."
   else
-    printf 'PROJECT\tREPO\tSTATE\tQUEUE\tLAST\tCHECKOUT\tFILES\n%s\n' "$rows" |
-      awk -F'\t' '{ for (k = 1; k <= NF; k++) { c[NR, k] = $k; if (length($k) > w[k]) w[k] = length($k) } n = NF }
-        END { for (i = 1; i <= NR; i++) { line = ""; for (k = 1; k < n; k++) line = line sprintf("%-" w[k] "s  ", c[i, k]); print line c[i, n] } }'
+    printf 'PROJECT\tREPO\tSTATE\tQUEUE\tLAST\tCHECKOUT\tFILES\n%s\n' "$rows" | d_table
   fi
   [[ -n $up ]] || echo "(The daemon does not answer on port $(d_port): bana daemon install starts it.)"
 }

@@ -45,6 +45,7 @@ Its settings (bana.conf's `daemon.*` keys) are read at `bana add`, so run it aga
 bana list                        # the projects added here: state, queue, last build, checkout, files
 bana pause [PROJECT]             # no automatic builds of its pushes; Run now, fixes and releases still work
 bana resume [PROJECT]            # the pushes that waited build
+bana queue                       # what runs and what waits, in order (add, pending, all, clear: below)
 bana remove [PROJECT] [--purge]  # its CI here goes; --purge also its clone, builds and state
 ```
 
@@ -71,7 +72,8 @@ click has a submenu for each project (*Cancel #N*, *Fix #N with Claude…*, *Pub
 builds*) and *Quit bana*, which stops local CI until the next login.
 
 **The page**, *Local CI*, has a project picker (with two or more projects), the queue, the running build with
-its jobs and live log, and the history. *Run now* builds a branch at any tier, which is how a nightly runs.
+its jobs and live log, and the history. *Run now* builds a branch at any tier, which is how a nightly runs;
+*Add to queue* builds it after what waits.
 *Pause automatic builds* holds the pushes (the running build finishes, and Run now still builds); *Cancel* stops
 one; *Re-run* builds the same commit again.
 
@@ -89,9 +91,24 @@ in a terminal, where the project's hook can ask. They are kept a week, and the n
 while the branch is there, so the latest nightly of main can always be installed. A failed build's uploads stay
 as act left them, for a week; a problem with the files never changes a build's result.
 
-**One build at a time.** The daemon builds one project's build at a time, each project in turn; another
-project's queue says *after wid #12*. The daemon and `bana ci` share a lock: while the daemon builds, `bana ci`
-stops with *act is busy here*, and while your `bana ci` runs, the daemon's builds wait.
+**One queue, first in, first out.** The machine runs one build at a time, in the order they were queued,
+whatever their project; *Run now* and *Re-run* go to the front. The queue is files on disk, so what waits is
+there after a restart, in the same order. Pushes join it by themselves. To add the rest:
+
+```sh
+bana queue pending               # every branch a push would build and nobody built, such as those from before bana
+bana queue all                   # queue all of them, the oldest commit first
+bana queue add [BRANCH] [TIER]   # one branch's newest commit on GitHub (default: this checkout's)
+bana queue clear [PROJECT]       # take out what waits
+```
+
+On the page these are *Queue all pending…* and *Add to queue*. From GitHub, or from Claude in the cloud: put the
+label `bana` on an open pull request (`bana:nightly` for another tier). The daemon queues its branch at the next
+fetch and takes the label off. Claude Code in the checkout has the tools `ci_queue` and `queue_build`. More in
+[docs/DAEMON.md](docs/DAEMON.md#the-queue).
+
+The daemon and `bana ci` share a lock: while the daemon builds, `bana ci` stops with *act is busy here*, and
+while your `bana ci` runs, the daemon's builds wait.
 
 **Sleep.** Nothing keeps the Mac awake while idle. While act runs, `caffeinate` stops idle sleep; closing the lid
 still sleeps the Mac, and the build pauses until it wakes. After a wake the next fetch comes within 30 seconds

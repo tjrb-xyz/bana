@@ -2,7 +2,8 @@
 //! `~/.bana/<prefix>/daemon/settings` is there (`bana add` writes it, `bana
 //! remove` removes it): each is a [`Daemon`], with its own routes
 //! ([`crate::server::project_router`]), watcher and poster. One runner runs
-//! their builds, one at a time on the machine, each project in turn.
+//! their builds, one at a time on the machine, first in, first out whatever
+//! the project ([`Registry::queue`]).
 //!
 //! The files are the truth. A scan reads them at start, on `POST
 //! /ci/v1/projects` (bana add, remove, pause and resume send it) and every
@@ -14,11 +15,11 @@
 //! by an older bana's daemon) is kept as its error, shown by `bana list`, and
 //! the others run on.
 
-use crate::daemon::{Daemon, Machine, Settings, MACHINE_DIR};
+use crate::daemon::{Daemon, Machine, Settings, MACHINE_DIR, PAUSED};
 use crate::upgrade;
 use axum::Router;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -49,8 +50,6 @@ pub struct Registry {
     /// Counts the changes: any project's summary, or the projects.
     changed: watch::Sender<u64>,
     entries: Mutex<BTreeMap<String, Entry>>,
-    /// The project whose build ran last: the next turn starts after it.
-    last: Mutex<Option<String>>,
     /// One scan at a time.
     scanning: tokio::sync::Mutex<()>,
     stop: watch::Sender<bool>,
@@ -79,7 +78,6 @@ impl Registry {
             run: Arc::new(Notify::new()),
             changed: watch::Sender::new(0),
             entries: Mutex::new(BTreeMap::new()),
-            last: Mutex::new(None),
             scanning: tokio::sync::Mutex::new(()),
             stop: watch::Sender::new(false),
             tasks: Mutex::new(Vec::new()),
@@ -324,30 +322,86 @@ impl Registry {
         }
     }
 
-    /// Runs the projects' builds one at a time, each project in turn from
-    /// the one after the last served: the first whose queue may start runs
-    /// its next build to its end, while the others' queues say they wait
-    /// for it.
+    /// The projects, the one whose next build comes first in the machine's
+    /// queue first ([`crate::watch::Request::place`]), those with none last.
+    fn in_line(&self) -> Vec<(String, Daemon)> {
+        let mut all = self.daemons();
+        all.sort_by_cached_key(|(_, d)| {
+            let place = d.next_place();
+            (place.is_none(), place)
+        });
+        all
+    }
+
+    /// The machine's one queue: the build that runs, then every project's
+    /// queued builds in the order they run, then those a pause holds. Each is
+    /// the project's own row ([`crate::actlog::QueuedView`]) with its
+    /// `prefix` and `state` (`running`, `queued` or `held`).
+    pub fn queue(&self) -> Vec<Value> {
+        let row = |prefix: &str, state: &str, view: Value| {
+            let mut v = view;
+            v["prefix"] = json!(prefix);
+            v["state"] = json!(state);
+            v
+        };
+        let mut rows = Vec::new();
+        let (mut lines, mut held) = (Vec::new(), Vec::new());
+        for (prefix, d) in self.daemons() {
+            let sum = d.published();
+            if let Some(b) = &sum.running {
+                let queued_at = d.request(b.id).map(|r| r.queued_at);
+                rows.push(row(
+                    &prefix,
+                    "running",
+                    json!({"id": b.id, "ref": b.git_ref, "sha": b.sha, "tier": b.tier,
+                        "trigger": b.trigger, "asked": b.asked, "queued_at": queued_at,
+                        "waiting": null}),
+                ));
+            }
+            let mut line = VecDeque::new();
+            for (r, paused) in d.line() {
+                if paused {
+                    let view = json!(r.view(Some(PAUSED.into())));
+                    held.push((r.queued_at, row(&prefix, "held", view)));
+                } else {
+                    let why = sum.queue.iter().find(|q| q.id == r.id);
+                    let view = json!(r.view(why.and_then(|q| q.waiting.clone())));
+                    line.push_back((r.place(), row(&prefix, "queued", view)));
+                }
+            }
+            lines.push(line);
+        }
+        // Each project keeps its own order: the next is the first of the heads.
+        while let Some(line) = lines
+            .iter_mut()
+            .filter(|l| !l.is_empty())
+            .min_by_key(|l| l[0].0)
+        {
+            rows.extend(line.pop_front().map(|(_, v)| v));
+        }
+        held.sort_by_key(|(at, _)| *at);
+        rows.extend(held.into_iter().map(|(_, v)| v));
+        rows
+    }
+
+    /// Runs the projects' builds one at a time, first in, first out: the
+    /// first project in line whose queue may start runs its next build to
+    /// its end, while the others' queues say they wait for it.
     async fn runner(self: Arc<Self>) {
         let mut stop = self.stop.subscribe();
         loop {
             if *stop.borrow() {
                 return;
             }
-            let all = self.daemons();
-            let last = locked(&self.last).clone();
-            let at = last
-                .and_then(|l| all.iter().position(|(p, _)| *p > l))
-                .unwrap_or(0);
+            let all = self.in_line();
             let mut ran = false;
-            for (prefix, d) in all[at..].iter().chain(&all[..at]) {
+            for (prefix, d) in &all {
                 if *stop.borrow() {
                     return;
                 }
                 let Some((id, cancel)) = d.next_build().await else {
                     continue;
                 };
-                *locked(&self.last) = Some(prefix.clone());
                 let why = format!("after {prefix} #{id}");
                 let build = d.run_build(id, cancel);
                 tokio::pin!(build);
@@ -599,8 +653,8 @@ echo "end $BANA_BUILD" >>"$ctl/order"
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn one_build_at_a_time_each_project_in_turn() {
-        let h = Home::new("turns", &["ta", "tb"]);
+    async fn one_build_at_a_time_first_in_first_out() {
+        let h = Home::new("line", &["ta", "tb"]);
         let r = h.start().await;
         let (pa, pb) = (&h.p[0], &h.p[1]);
         assert_eq!(r.prefixes(), [pa.prefix.clone(), pb.prefix.clone()]);
@@ -609,43 +663,89 @@ echo "end $BANA_BUILD" >>"$ctl/order"
         poll(&a).await;
         poll(&b).await;
 
-        // a's two pushes, then b's: a runs one, b waits for it.
+        // Queued times are in seconds: a push in each of four.
+        let later = || tokio::time::sleep(Duration::from_millis(1100));
         h.hold(true);
         pa.commit("pass", "a1");
         pa.push("main");
+        poll(&a).await;
+        until("a's first build", || a.running().is_some()).await;
+        later().await;
         pa.commit("pass", "a2");
         pa.push("side");
         poll(&a).await;
-        until("a's first build", || a.running().is_some()).await;
+        later().await;
         pb.commit("pass", "b1");
         pb.push("main");
         poll(&b).await;
-        let (id, _) = a.running().unwrap();
-        let after = format!("after {} #{id}", pa.prefix);
+        later().await;
+        pa.commit("pass", "a3");
+        pa.push("more");
+        poll(&a).await;
+        let after = format!("after {} #1", pa.prefix);
         until("b to wait for a", || {
             b.published().queue.first().and_then(|q| q.waiting.clone()) == Some(after.clone())
         })
         .await;
         let rows = r.rows();
-        assert_eq!(row(&rows, &pa.prefix)["running"]["id"], id, "{rows:?}");
+        assert_eq!(row(&rows, &pa.prefix)["running"]["id"], 1, "{rows:?}");
         assert_eq!(row(&rows, &pb.prefix)["queue"], 1, "{rows:?}");
+        let line = |r: &Registry| -> Vec<(String, u64, String)> {
+            let text = |v: &Value| v.as_str().unwrap().to_string();
+            r.queue()
+                .iter()
+                .map(|v| {
+                    (
+                        text(&v["prefix"]),
+                        v["id"].as_u64().unwrap(),
+                        text(&v["state"]),
+                    )
+                })
+                .collect()
+        };
+        let at = |p: &Project, id: u64, state: &str| (p.prefix.clone(), id, state.to_string());
+        assert_eq!(
+            line(&r),
+            [
+                at(pa, 1, "running"),
+                at(pa, 2, "queued"),
+                at(pb, 1, "queued"),
+                at(pa, 3, "queued")
+            ]
+        );
+        // Run now goes to the front, of every project's; a pause holds the
+        // pushes of the project it is on, and no other's.
+        let now = b.run_now("main", "nightly").unwrap();
+        a.set_paused(true);
+        assert_eq!(
+            line(&r),
+            [
+                at(pa, 1, "running"),
+                at(pb, now, "queued"),
+                at(pb, 1, "queued"),
+                at(pa, 2, "held"),
+                at(pa, 3, "held")
+            ]
+        );
+        a.set_paused(false);
         h.hold(false);
-        for (d, id) in [(&a, 1), (&a, 2), (&b, 1)] {
+        for (d, id) in [(&a, 1), (&a, 2), (&a, 3), (&b, 1), (&b, now)] {
             assert_eq!(finished(d, id).await.build.state, BuildState::Success);
         }
-        // Never two at once, and b before a's second.
+        // Never two at once, and in the order they came.
         let order = h.order();
-        let who: Vec<String> = order
+        let who: Vec<&str> = order
             .iter()
             .filter_map(|l| l.strip_prefix("start "))
-            .map(|b| b.rsplit_once('-').unwrap().0.to_string())
             .collect();
-        let turns = [pa.prefix.clone(), pb.prefix.clone(), pa.prefix.clone()];
-        assert_eq!(who, turns, "{order:?}");
+        let want = [(pa, 1), (pb, now), (pa, 2), (pb, 1), (pa, 3)]
+            .map(|(p, id)| format!("{}-{id}", p.prefix));
+        assert_eq!(who, want, "{order:?}");
         for pair in order.chunks(2) {
             let started = pair[0].strip_prefix("start ").unwrap();
             assert_eq!(pair[1], format!("end {started}"), "{order:?}");
         }
+        assert!(r.queue().is_empty());
         r.shutdown().await;
         h.remove();
     }
