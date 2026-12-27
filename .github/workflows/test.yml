@@ -82,6 +82,16 @@ jobs:
           "$RUNNER_TEMP/act/act" --version
       - name: tests/e2e-daemon.sh
         run: BANA_E2E=1 BANA_E2E_ACT="$RUNNER_TEMP/act/act" tests/e2e-daemon.sh
+      # systemd's user manager runs without a login once the user lingers.
+      - name: tests/self-upgrade.sh, under systemd
+        if: ${{ !cancelled() }}
+        run: |
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR=/run/user/$(id -u)
+          export XDG_RUNTIME_DIR
+          for _ in 1 2 3 4 5 6 7 8 9 10; do ! systemctl --user show-environment >/dev/null 2>&1 || break; sleep 1; done
+          BANA_E2E=1 tests/self-upgrade.sh | tee "$RUNNER_TEMP/self-upgrade"
+          grep -qx 'The service manager: systemd' "$RUNNER_TEMP/self-upgrade"
 
   # On a Mac: the manager with its menu bar compiled, a real LaunchAgent install, and
   # the daemon end to end with host jobs only (no Docker on GitHub's Macs). One job,
@@ -202,6 +212,10 @@ jobs:
       - name: tests/e2e-daemon.sh, host jobs only (the ps -Eww marker sweep, caffeinate)
         if: ${{ !cancelled() }}
         run: BANA_E2E=1 BANA_E2E_DOCKER=0 BANA_E2E_ACT="$RUNNER_TEMP/act/act" tests/e2e-daemon.sh
+      # Last: it builds in manager/target.
+      - name: tests/self-upgrade.sh, under launchd
+        if: ${{ !cancelled() }}
+        run: BANA_E2E=1 tests/self-upgrade.sh
 
   # Does GitHub take a status whose target_url is a loopback link (the daemon's page)?
   # The daemon's own poster posts to this commit, with one and then without, and reads

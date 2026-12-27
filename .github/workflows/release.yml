@@ -1,19 +1,28 @@
 name: release
-# bana's own releases. A tag vX.Y.Z, pushed by hand, of a commit on main whose version is X.Y.Z
-# publishes one (through the `release` environment, where reviewers can be required). By hand
-# (Actions, release, Run workflow, a version): a dry run, the same jobs up to the artifact
-# bana-vX.Y.Z-dist, and never a release. README.md's "Releasing bana" has the steps.
+# bana's own releases. A merge into main that changes what bana runs publishes the next one, with
+# the version .github/release.sh next says, and every daemon that updates itself installs it
+# minutes later: so nothing is published unless bana's tests pass, on Linux and a Mac, and the
+# release installs there. Publishing goes through the `release` environment, where reviewers can
+# be required. A tag vX.Y.Z, pushed by hand, of a commit on main whose version is X.Y.Z, publishes
+# too (prereleases). By hand (Actions, release, Run workflow): a dry run, the same jobs up to the
+# artifact bana-vX.Y.Z-dist, and never a release. README.md's "Releasing bana" has the steps.
 on:
   push:
+    branches: [main]
     tags: ['v*']
+  # A merge whose release failed (a test, GitHub itself) is tried again: with nothing left to
+  # release, the first job ends the run.
+  schedule:
+    - cron: '17 */6 * * *'
   workflow_dispatch:
     inputs:
       version:
-        description: X.Y.Z, the version on this branch (a dry run; it never publishes)
-        required: true
+        description: X.Y.Z, the version on this branch (none, the next one). A dry run, it never publishes
+        required: false
         type: string
 permissions:
   contents: read
+# One at a time on main: a merge meanwhile waits, and has the changes of those it passed.
 concurrency:
   group: release-${{ inputs.version || github.ref_name }}
   cancel-in-progress: false
@@ -23,7 +32,8 @@ env:
   # creates it there. One value for both.
   BANA_RELEASE_REPO: ${{ github.repository }}
 jobs:
-  # The version: the tag's (or the one asked for), bin/bana's and the manager's, all one.
+  # The version: on main the next one, or none, which ends the run here (every job needs one).
+  # Else the tag's (or the one asked for), bin/bana's and the manager's, all one.
   check:
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -41,10 +51,14 @@ jobs:
           ASKED: ${{ inputs.version }}
         run: |
           set -euo pipefail
-          if [ "$GITHUB_EVENT_NAME" = push ]; then V=${GITHUB_REF_NAME#v}; else V=$ASKED; fi
-          [ -n "$V" ] || { echo "::error::no version: the input version, X.Y.Z"; exit 1; }
-          .github/release.sh check "$V"
-          if [ "$GITHUB_EVENT_NAME" = push ] && ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+          case $GITHUB_REF in refs/tags/*) V=${GITHUB_REF_NAME#v} ;; *) V=$ASKED ;; esac
+          if [ -n "$V" ]; then
+            .github/release.sh check "$V"
+          else
+            V=$(.github/release.sh next)
+            echo "${V:+bana $V is next}" | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          if [ "$GITHUB_REF_TYPE" = tag ] && ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
             echo "::error::$GITHUB_REF_NAME is not a commit on main"
             exit 1
           fi
@@ -56,6 +70,8 @@ jobs:
   # called workflow may not ask for more than its caller gives, even for a job it skips: they
   # are granted here, and never run (called: true skips them).
   tests:
+    needs: check
+    if: needs.check.outputs.v != ''
     uses: ./.github/workflows/test.yml
     with:
       called: true
@@ -66,6 +82,7 @@ jobs:
   # bana-manager for each platform, run once where it can, then packed with bin/bana and lib/.
   build:
     needs: check
+    if: needs.check.outputs.v != ''
     strategy:
       fail-fast: false
       matrix:
@@ -85,6 +102,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
+      - run: .github/release.sh bump "$V"
       - run: rustup target add "$T"
       - run: cargo build --release --locked --target "$T" --manifest-path manager/Cargo.toml
       - name: statically linked
@@ -140,6 +158,7 @@ jobs:
           pattern: bana-*
           merge-multiple: true
           path: dist
+      - run: .github/release.sh bump "$V"
       - run: .github/release.sh dist dist "$V"
       - run: cd dist && sha256sum -c SHA256SUMS
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -180,18 +199,19 @@ jobs:
           sh dist/install.sh --from dist --prefix "$p" --bin-dir "$b" --uninstall --yes
           test ! -e "$p" || test -z "$(ls -A "$p")"
 
-  # Only from a tag: a draft with the files, its assets read back (names and sha256s), then
-  # published; Latest when it is the highest final version, as bana's own publish does.
+  # Only from main or a tag: a draft with the files, its assets read back (names and sha256s),
+  # then published, which makes the tag on main's commit when there is none; Latest when it is the
+  # highest final version, as bana's own publish does.
   publish:
     needs: [check, tests, dist, verify]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name != 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release
     permissions:
       contents: write
     env:
-      TAG: ${{ github.ref_name }}
+      TAG: v${{ needs.check.outputs.v }}
       V: ${{ needs.check.outputs.v }}
       PRE: ${{ needs.check.outputs.prerelease }}
     steps:
@@ -218,6 +238,16 @@ jobs:
             echo "::error::$TAG has a release already: nothing changed"
             exit 1
           fi
+          # Main's commit gets the tag as the release is published; a tag by then is another's.
+          at=--verify-tag
+          if [ "$GITHUB_REF_TYPE" = branch ]; then
+            at="--target $GITHUB_SHA"
+            if [ -n "$(git ls-remote --tags origin "refs/tags/$TAG")" ]; then
+              echo "::error::the tag $TAG is there already: nothing changed"
+              exit 1
+            fi
+          fi
+          top=$({ git tag -l 'v*'; echo "$TAG"; } | grep -v -- - | sort -V | tail -1)
           cd dist
           sha256sum -c SHA256SUMS
           files=$(ls -- *.tar.gz install.sh SHA256SUMS)
@@ -225,8 +255,8 @@ jobs:
           [ "$PRE" = false ] || pre=--prerelease
           # Until it is published, a failure deletes the draft (there was no release before).
           trap 'gh release delete "$TAG" -R "$R" --yes --cleanup-tag=false || true' EXIT
-          # shellcheck disable=SC2086 # the file names and the flag, split on purpose
-          gh release create "$TAG" -R "$R" --draft --verify-tag --title "bana $V" \
+          # shellcheck disable=SC2086 # the file names and the flags, split on purpose
+          gh release create "$TAG" -R "$R" --draft $at --title "bana $V" \
             --notes-file notes.md --generate-notes $pre $files
           # shellcheck disable=SC2086
           want=$(sha256sum -- $files | awk '{ print $2, "sha256:" $1 }' | sort)
@@ -237,7 +267,6 @@ jobs:
             exit 1
           fi
           latest=--latest=false
-          top=$(git tag -l 'v*' | grep -v -- - | sort -V | tail -1)
           if [ "$PRE" = false ] && [ "$top" = "$TAG" ]; then latest=--latest; fi
           gh release edit "$TAG" -R "$R" --draft=false "$latest"
           trap - EXIT
