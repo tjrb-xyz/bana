@@ -112,6 +112,23 @@ check "version: bump, in bin/bana" has "$r/bin/bana" "BANA_VERSION=9.9.9"
 check "version: bump, in Cargo.lock's bana-manager" same "$(grep -A1 '^name = "bana-manager"$' "$r/manager/Cargo.lock" | tail -1)" 'version = "9.9.9"'
 check "version: bump keeps bin/bana a program" test -x "$r/bin/bana"
 check "version: bump leaves the rest" same "$(diff "$bana" "$r/bin/bana" | grep -c '^[<>]')" 2
+# What a merge into main is released as (release.sh next): by the tags, and what changed since.
+next() { bash "$r/.github/release.sh" next 2>"$T/out"; }
+nextc() { git -C "$r" add -A && git -C "$r" -c user.name=t -c user.email=t@t commit -qm "$1"; }
+mkdir -p "$r/lib" "$r/manager/src" && echo a >"$r/lib/a.sh" && git -C "$r" init -q -b main && nextc one
+check "next: no release yet: the version as it is" same "$(next)" 9.9.9
+git -C "$r" tag v9.9.9 && git -C "$r" tag v9.9.10-rc.1 && git -C "$r" tag v9.10.0-rc.1
+echo doc >"$r/README.md" && nextc docs
+check "next: nothing bana runs changed: none" same "$(next)" ""
+check "next: and says so" has "$T/out" "What bana runs is as in v9.9.9: nothing to release"
+echo b >"$r/lib/a.sh" && nextc lib
+check "next: a change is the next patch" same "$(next)" 9.9.10
+git -C "$r" tag v9.9.10 && echo b >"$r/manager/src/b.rs" && nextc src
+check "next: after 9.9.10, by number" same "$(next)" 9.9.11
+bash "$r/.github/release.sh" bump 9.10.0 >/dev/null && nextc bump
+check "next: a version above every release is that" same "$(next)" 9.10.0
+bash "$r/.github/release.sh" bump 9.11.0-rc.1 >/dev/null && nextc rc
+check "next: a prerelease is tagged by hand" same "$(next)" ""
 # How bana came, as bana settings says: a dev checkout, the old install.sh's ~/.bana/src, a
 # submodule, a copy inside a project, a release.
 k=$T/w/k
@@ -744,13 +761,13 @@ check "systemd: and its pid where root keeps it" has "$FAKE_STATE/ctr/bana-syste
 # sd_int: Ctrl-C for act in its container, through the pid file; asked before act started, act
 # does not start. (Here act is this bash's: started as sd_one starts it, in its own process
 # group, as without job control a background command ignores SIGINT.)
+rm -f "$FAKE_STATE/act.inner"
 FAKE_ACT_INT=1 FAKE_ACT_SLEEP_SYSD=30 sdx "$sd_up_here"'
   set -m
   (sd_act "$sd_name" "$sd_uid" workflow_dispatch -j sd) &
   p=$!
   set +m
-  for i in $(seq 100); do [[ ! -e $FAKE_STATE/act.inner.env ]] || break; sleep 0.05; done
-  sleep 0.3
+  for i in $(seq 200); do [[ ! -s $FAKE_STATE/act.inner ]] || break; sleep 0.05; done
   sd_live=$sd_name
   sd_int
   st=0; wait "$p" || st=$?; echo "st=$st"' >"$T/out" 2>&1
@@ -1321,7 +1338,7 @@ rm -f "$FAKE_STATE/act.inner" "$FAKE_STATE/act.inner.int"
 FAKE_ACT_INT_SYSD=2 FAKE_ACT_SLEEP_SYSD=30 FAKE_ACT_OUT=$(cat "$sdfx/first.jsonl") FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") \
   BANA_PROJECT_ROOT=$src BANA_ACT_LOCKED=1 sdci --bg "${own_group[@]}" bash "$bana" ci quick --event event.json -- "${daemon_flags[@]}" >"$T/out" 2>"$T/err" &
 p=$!
-until_there "$FAKE_STATE/ctr/bana-systemd-other/act.pid"
+until_there "$FAKE_STATE/act.inner"
 kill -INT "$p"
 until_there "$FAKE_STATE/act.inner.int"
 kill -TERM "$p"
@@ -1352,7 +1369,7 @@ rm -rf "$ci" "$FAKE_STATE/act.inner" "$FAKE_STATE/act.inner.int" "$FAKE_STATE/do
 FAKE_LOCK_SEEN=$HOME/.bana/act.lock FAKE_ACT_INT_SYSD=1 FAKE_ACT_SLEEP_SYSD=30 FAKE_ACT_OUT=$(cat "$sdfx/first.txt") \
   FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") sdci --bg "${own_group[@]}" bash "$bana" ci >"$T/out" 2>&1 &
 p=$!
-until_there "$FAKE_STATE/ctr/bana-systemd-wid/act.pid"
+until_there "$FAKE_STATE/act.inner"
 kill -INT -- "-$p"
 wait "$p" && st=0 || st=$?
 check "ci systemd: Ctrl-C reaches the container's act once" same "$(tr '\n' ' ' 2>/dev/null <"$FAKE_STATE/act.inner.int")" "int "
@@ -2214,6 +2231,7 @@ daemon.poll = 30
 daemon.timeout = 120
 daemon.supersede = queued
 daemon.token = gh
+daemon.label = bana
 fix.rounds = 5
 fix.token = none
 path = $HOME/.cargo/bin:$PATH
@@ -2310,6 +2328,92 @@ check "list: and their pause" grep -qE "^two +acme/two +down, paused " "$T/out"
 check "list: says the daemon is down" has "$T/out" "(The daemon does not answer on port 8471: bana daemon install starts it.)"
 touch "$FAKE_STATE/launchd-xyz.tjrb.bana"
 
+# bana queue: the machine's queue, and what joins it.
+q_ago() { echo $(($(date +%s) - $1)); }
+cat >"$FAKE_STATE/queue-all-queue.json" <<JSON
+[
+{"asked":null,"id":12,"job":null,"prefix":"wid","queued_at":$(q_ago 300),"ref":"refs/heads/main","sha":"1a2b3c4d5e","state":"running","tier":"quick","trigger":"push","waiting":null},
+{"asked":"#7","id":3,"prefix":"two","queued_at":$(q_ago 7300),"ref":"feature/a","sha":"2b3c4d5e6f","state":"queued","tier":"nightly","trigger":"queue","waiting":"after wid #12"},
+{"asked":"Claude","id":13,"prefix":"wid","queued_at":$(q_ago 200000),"ref":"side","sha":"3c4d5e6f7a","state":"queued","tier":"","trigger":"queue","waiting":null},
+{"id":14,"prefix":"wid","queued_at":$(q_ago 100),"ref":"other","sha":"4d5e6f7a8b","state":"held","tier":"quick","trigger":"push","waiting":"paused"},
+{"asked":null,"id":15,"job":"rust","prefix":"wid","queued_at":$(q_ago 100),"ref":"main","sha":"1a2b3c4d5e","state":"queued","tier":"quick","trigger":"manual","waiting":null}
+]
+JSON
+: >"$FAKE_LOG"
+(cd "$HOME" && bash "$bana" queue) >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue: what runs and waits, of every project, in order" same "$(tr -s ' ' <"$T/out")" \
+  "PROJECT BUILD REF COMMIT TIER WHY QUEUED STATE
+wid #12 main 1a2b3c4 quick push 5 min running
+two #3 feature/a 2b3c4d5 nightly label on #7 2 h after wid #12
+wid #13 side 3c4d5e6 - added by Claude 2 days waits
+wid #14 other 4d5e6f7 quick push 1 min paused
+wid #15 main 1a2b3c4 quick manual, job rust 1 min waits"
+check "queue: the token goes on stdin" same "$(cat "$FAKE_STATE/curl.stdin")" "Authorization: Bearer 0123456789abcdef0123"
+rm "$FAKE_STATE/queue-all-queue.json"
+bash "$bana" queue >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue: empty" same "$(cat "$T/out")" "Nothing runs or waits. bana queue pending lists what was never built."
+
+q_sha=$(git rev-parse HEAD) q_br=$(git symbolic-ref --short HEAD)
+printf '{"already":false,"build":15,"paused":false,"ref":"refs/heads/%s","sha":"%s","tier":"quick"}\n' "$q_br" "$q_sha" >"$FAKE_STATE/queue-wid-queue.json"
+: >"$FAKE_LOG"
+bash "$bana" queue add >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue add: the branch checked out here" has "$FAKE_LOG" \
+  "-X POST -H Content-Type: application/json --data {\"ref\":\"$q_br\"} http://127.0.0.1:8471/ci/v1/p/wid/queue"
+check "queue add: says its build" same "$(sed 's/\x1b\[[0-9;]*m//g' "$T/out")" "wid: $q_br ${q_sha:0:7} (quick) is queued: #15"
+printf '{"already":true,"build":15,"paused":true,"ref":"refs/heads/%s","sha":"5e6f7a8b9c","tier":"quick"}\n' "$q_br" >"$FAKE_STATE/queue-wid-queue.json"
+bash "$bana" queue add >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue add: one that waits already" has "$T/out" "wid: $q_br 5e6f7a8 (quick) waits or runs already: #15"
+check "queue add: the checkout is not what GitHub has" has "$T/out" "your checkout is at ${q_sha:0:7}. A push builds by itself."
+check "queue add: a paused project" has "$T/out" "wid is paused: bana resume wid lets it build"
+: >"$FAKE_LOG"
+bash "$bana" queue add feature/a nightly -p two >"$T/out" 2>&1 || true
+check "queue add: a branch, a tier and a project" has "$FAKE_LOG" "--data {\"ref\":\"feature/a\",\"tier\":\"nightly\"} http://127.0.0.1:8471/ci/v1/p/two/queue"
+bash "$bana" queue add -p two >"$T/out" 2>&1 || true
+check "queue add: another project needs its branch named" has "$T/out" "Which branch of two?"
+bash "$bana" queue add 'a"b' >"$T/out" 2>&1 || true
+check "queue add: a branch no build can have" has "$T/out" 'Not a branch bana can build: a"b'
+echo '{"error":"no branch or tag nope on acme/widget: push it first"}' >"$FAKE_STATE/queue-wid-queue.json"
+echo 409 >"$FAKE_STATE/queue-wid-queue.code"
+if bash "$bana" queue add nope >"$T/out" 2>&1; then r=0; else r=$?; fi
+check "queue add: refused, and why" has "$T/out" "wid: no branch or tag nope on acme/widget: push it first"
+check "queue add: refused is a failure" same "$r" 1
+echo 404 >"$FAKE_STATE/queue-wid-queue.code"
+bash "$bana" queue add nope >"$T/out" 2>&1 || true
+check "queue add: a daemon from before this" has "$T/out" "The daemon runs an older bana, without this: bana daemon install"
+rm "$FAKE_STATE"/queue-wid-queue.*
+
+printf '[\n{"at":%s,"ref":"refs/heads/old","sha":"6f7a8b9c0d","tier":"quick"},\n{"at":%s,"ref":"refs/heads/new","sha":"7a8b9c0d1e","tier":"quick"}\n]\n' \
+  "$(q_ago 400000)" "$(q_ago 8000)" >"$FAKE_STATE/queue-wid-pending.json"
+: >"$FAKE_LOG"
+bash "$bana" queue pending >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue pending: every project's, the oldest first" same "$(tr -s ' ' <"$T/out")" \
+  "PROJECT BRANCH COMMIT TIER COMMITTED
+wid old 6f7a8b9 quick 4 days
+wid new 7a8b9c0 quick 2 h
+bana queue all queues them."
+check "queue pending: queues nothing" lacks "$FAKE_LOG" "POST"
+: >"$FAKE_LOG"
+bash "$bana" queue all >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue all: asks every project" same "$(grep -o 'POST .*/pending' "$FAKE_LOG" | grep -o '/p/[a-z]*/' | tr '\n' ' ')" "/p/two/ /p/wid/ "
+check "queue all: how many" has "$T/out" "Queued 2 (bana queue shows them; bana queue clear PROJECT takes them out)."
+: >"$FAKE_LOG"
+echo '{"error":"two: daemon.lock is busy"}' >"$FAKE_STATE/queue-two-pending.json"
+echo 503 >"$FAKE_STATE/queue-two-pending.code"
+if bash "$bana" queue all >"$T/out" 2>&1; then r=0; else r=$?; fi
+check "queue all: a project that could not start" has "$T/out" "two: two: daemon.lock is busy"
+check "queue all: the others go on, and it says so" same "$r $(grep -c "^wid " "$T/out")" "1 2"
+rm "$FAKE_STATE"/queue-two-pending.*
+: >"$FAKE_LOG"
+bash "$bana" queue all two >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue all PROJECT: only it" same "$(grep -c "/pending" "$FAKE_LOG") $(cat "$T/out")" "1 Nothing is pending: every branch bana builds was built, or waits."
+rm "$FAKE_STATE"/queue-wid-pending.json
+echo '{"cleared":3}' >"$FAKE_STATE/queue-two-clear.json"
+bash "$bana" queue clear two >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "queue clear PROJECT" has "$T/out" "two: 3 taken out of the queue"
+rm "$FAKE_STATE/queue-two-clear.json"
+bash "$bana" queue nope >"$T/out" 2>&1 || true
+check "queue: its usage" has "$T/out" "bana queue add [BRANCH] [TIER] [-p PROJECT]"
+
 # bana pause and resume: a flag file, read again by the daemon (or when it starts).
 : >"$FAKE_LOG"
 bash "$bana" pause >"$T/out" 2>&1 || { cat "$T/out"; false; }
@@ -2364,7 +2468,7 @@ check "daemon: bootstrap waits until launchd has let the old one go" \
 
 cat >"$FAKE_STATE/local.json" <<'JSON'
 {"repo":"acme/widget","prefix":"wid","machine":"mbp","now":1000,
- "watcher":{"fetched_at":980,"fetch_error":null,"paused":true,"docker":false,"lock_holder":null,"unposted":2,"post_error":"gh is signed out"},
+ "watcher":{"fetched_at":980,"fetch_error":null,"paused":true,"docker":false,"lock_holder":null,"unposted":2,"post_error":"gh is signed out","label_error":"bana stays on #7: gh is signed out"},
  "running":{"id":12,"ref":"main","sha":"abc","tier":"quick","trigger":"push","attempt":1,"state":"running","reason":null,
    "started_at":800,"ended_at":null,"elapsed":190,"description":"running on mbp: linux","jobs":[{"key":"linux","state":"running"}]},
  "queue":[{"id":13,"ref":"feat/x","sha":"def","tier":"quick","trigger":"push","queued_at":990,"waiting":null},{"id":14,"ref":"main"}],
@@ -2380,6 +2484,7 @@ check "daemon status: when it fetched" has "$T/out" "fetched 20 s ago"
 check "daemon status: paused" has "$T/out" "paused: automatic builds wait"
 check "daemon status: no Docker" has "$T/out" "Docker does not answer"
 check "daemon status: statuses not posted" has "$T/out" "statuses: gh is signed out (2 not posted)"
+check "daemon status: a label that stays" has "$T/out" "labels: bana stays on #7: gh is signed out"
 check "daemon status: the running build" has "$T/out" "running: #12 main (quick, 3 min): running on mbp: linux"
 check "daemon status: the queue" has "$T/out" "queued: 2 (next: #13 feat/x)"
 check "daemon status: the last build" has "$T/out" "last: #11 main failure: failed on mbp: mac (test)"
@@ -2617,6 +2722,8 @@ check "doctor: and nothing added" test ! -e "$d/daemon/settings" -a ! -e "$d/src
 git checkout -q .github/workflows/ci.yml
 BANA_DAEMON_POLL=5 bash "$bana" add </dev/null >"$T/out" 2>&1 || true
 check "add: checks daemon.poll" has "$T/out" "daemon.poll: seconds, at least 10"
+BANA_DAEMON_LABEL='please build' bash "$bana" add </dev/null >"$T/out" 2>&1 || true
+check "add: checks daemon.label" has "$T/out" "daemon.label: a word"
 BANA_DAEMON_TIER=weekly bash "$bana" add </dev/null >"$T/out" 2>&1 || true
 check "add: checks daemon.tier" has "$T/out" "daemon.tier: one of quick nightly release"
 BANA_FIX_ROUNDS=0 bash "$bana" add </dev/null >"$T/out" 2>&1 || true
@@ -2634,6 +2741,7 @@ check "settings: daemon.poll" has "$T/out" "daemon.poll = 30"
 check "settings: daemon.timeout" has "$T/out" "daemon.timeout = 120"
 check "settings: daemon.supersede" has "$T/out" "daemon.supersede = queued"
 check "settings: daemon.token" has "$T/out" "daemon.token = gh"
+check "settings: daemon.label" has "$T/out" "daemon.label = bana"
 check "settings: fix.*, with their defaults" same "$(grep '^fix\.' "$T/out" | tr '\n' ' ')" \
   "fix.rounds = 5 fix.token = none fix.allow =  fix.turns = 60 fix.budget_usd = 5 "
 check "bana init is said only where it points to bana add" same "$(grep -rn 'bana init' "$here/../bin" "$here/../lib" \
@@ -2945,10 +3053,12 @@ rm -rf "$T/dist9"
   bash "$c/.github/release.sh" dist "$T/dist9" 9.9.9) >"$T/out" 2>&1 || { cat "$T/out"; false; }
 check "package: a copy of bana, outside git, with GITHUB_SHA" test -f "$T/dist9/install.sh" -a -f "$T/dist9/bana-v9.9.9-linux-x64.tar.gz"
 
-# ---- workflows: release.yml publishes only from a tag; test.yml, called, runs no self-test ------
+# ---- workflows: release.yml publishes only from main or a tag; test.yml, called, no self-test ----
 gh_dir=$here/../.github/workflows
-check "workflows: publish only from a v tag's push" grep -qxF \
-  "    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')" "$gh_dir/release.yml"
+check "workflows: publish only from main or a v tag, never by hand" grep -qxF \
+  "    if: github.event_name != 'workflow_dispatch' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v'))" "$gh_dir/release.yml"
+check "workflows: and only what passed the tests and installs" grep -qxF \
+  "    needs: [check, tests, dist, verify]" "$gh_dir/release.yml"
 check "workflows: Run workflow takes a version, nothing else" same \
   "$(awk '/^  workflow_dispatch:/ { d = 1; next } d && !/^    / { exit } d && /^      [a-z_]+:$/ { print }' "$gh_dir/release.yml")" \
   "      version:"
@@ -3064,6 +3174,17 @@ up() { (cd "$HOME" && "$b/bana" upgrade "$@") >"$T/out" 2>&1; } # ARGS
 (cd "$HOME" && sh "$FAKE_RELEASES/download/v8.0.0/install.sh" --from "$FAKE_RELEASES/download/v8.0.0" --yes &&
   "$b/bana" daemon install --no-open) >"$T/out" 2>&1 || { cat "$T/out"; false; }
 echo v8.0.0 >"$FAKE_RELEASES/latest"
+check "upgrade: the daemon's settings have the release's command" has "$m/settings" "command = $b/bana"
+up --auto && st=0 || st=$?
+check "upgrade: --auto: it updates itself" same "$st $(cat "$T/out")" \
+  "0 bana updates itself between two builds, minutes after a release is out; bana upgrade --auto off stops that"
+up --auto off && st=0 || st=$?
+check "upgrade: --auto off" bash -c "test $st = 0 && test -e '$HOME/.bana/.no-auto-upgrade' && grep -qF 'bana does not update itself' '$T/out'"
+touch "$HOME/.bana/.no-upgrade-check"
+up --auto on && st=0 || st=$?
+check "upgrade: --auto on: it asks for releases again too" bash -c "test $st = 0 && ! ls -A '$HOME/.bana' | grep -q '^.no-'"
+up --auto maybe && st=0 || st=$?
+check "upgrade: --auto takes on or off" bash -c "test $st = 2 && grep -qF 'bana upgrade --auto [on|off]' '$T/out'"
 up --check && st=0 || st=$?
 check "upgrade: --check, the newest here: exit 0" same "$st $(cat "$T/out")" "0 bana 8.0.0 (release); newest v8.0.0"
 cp "$p/receipt" "$T/receipt"
@@ -3112,6 +3233,7 @@ printf '[\n{"prefix":"wid","running":{"id":7,"ref":"main"}}\n]\n' >"$FAKE_STATE/
 up --now && st=0 || st=$?
 rm -f "$FAKE_STATE/projects.json"
 check "upgrade: to 8.0.1" same "$st" 0
+check "upgrade: the settings name the command linked after it" has "$m/settings" "command = $b/bana"
 check "upgrade: --now does not wait for the build" lacks "$T/out" "runs: restarting"
 check "upgrade: the daemon moved first" has "$T/out" "The daemon runs bana 8.0.1 (was 8.0.0)."
 check "upgrade: current is 8.0.1" same "$(readlink "$p/current")" v8.0.1
@@ -3129,6 +3251,7 @@ fi
 up v8.0.0 --yes && st=0 || st=$?
 check "upgrade: v8.0.0 --yes" same "$st" 0
 check "upgrade: the daemon went first" has "$T/out" "The daemon runs bana 8.0.0 (was 8.0.1)."
+check "upgrade: and leaves 8.0.1 alone by itself" bash -c "grep -qx v8.0.1 '$HOME/.bana/.went-back-from' && grep -qF 'does not install v8.0.1 again by itself' '$T/out'"
 check "upgrade: current is 8.0.0 again, the daemon's too" bash -c "test \"\$(readlink '$p/current')\" = v8.0.0 && cmp -s '$p/v8.0.0/bin/bana' '$m/bin/bana'"
 rm "$FAKE_RELEASES/latest"
 up && st=0 || st=$?
@@ -3254,6 +3377,15 @@ FAKE_LATEST=v9.9.9 bash "$bana" list >"$T/out" 2>&1 || true
 check "notice: bana list's last line" same "$(tail -1 "$T/out")" "bana v9.9.9 is out: bana upgrade"
 FAKE_LATEST=v9.9.9 bash "$bana" daemon status >"$T/out" 2>&1 || true
 check "notice: bana daemon status's last line" same "$(tail -1 "$T/out")" "bana v9.9.9 is out: bana upgrade"
+check "notice: a checkout's daemon does not update itself" has "$T/out" "bana does not update itself: bana upgrade --auto says why"
+check "notice: a checkout's settings have no command" lacks "$HOME/.bana/daemon.d/settings" "command ="
+bash "$bana" upgrade --auto >"$T/out" 2>&1 || true
+check "notice: and --auto says why" has "$T/out" "bana updates itself when it is a release's, and this one is not"
+h='{"ok":true,"daemon":true,"global":true,"version":"8.0.1","pid":2,"upgraded":{"at":5,"from":"8.0.0","to":"v8.0.1"},"upgrades_itself":true,"latest":"v9.9.9","latest_note":"it installs itself now"}'
+FAKE_HEALTH=$h bash "$bana" daemon status >"$T/out" 2>&1 || true
+check "notice: what bana does about it" same "$(tail -1 "$T/out")" "bana v9.9.9 is out: it installs itself now"
+check "notice: and that it updated itself" has "$T/out" \
+  "bana updates itself between two builds (last from 8.0.0 to 8.0.1); bana upgrade --auto off stops that"
 bash "$bana" list >"$T/out" 2>&1 || true
 check "notice: none when none is out" lacks "$T/out" "is out"
 check "notice: bana version, with the daemon on another" same "$(FAKE_VERSION=0.0.1 bash "$bana" version | tail -1)" \

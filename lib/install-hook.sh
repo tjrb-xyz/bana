@@ -32,8 +32,9 @@ pre-install)
         ;;
       esac
     fi
+    # The command the daemon updates itself with, from here on: the one linked below.
     # shellcheck disable=SC2086 # no flag, or --now
-    "$INSTALL_DIR/bin/bana" daemon install --no-open ${BANA_UPGRADE_NOW:+--now} || exit 1
+    BANA_COMMAND=$l "$INSTALL_DIR/bin/bana" daemon install --no-open ${BANA_UPGRADE_NOW:+--now} || exit 1
   fi
   if [ -L "$l" ]; then
     to=$(readlink "$l")

@@ -33,6 +33,11 @@
 //! since Claude's code runs in them. They are kept apart from the 100 builds,
 //! until their fix goes or 14 days after its last round.
 //!
+//! Builds are also added at the back of the queue ([`Daemon::queue_build`]):
+//! by `bana queue add`, by Claude, and by a label on a pull request, which the
+//! watcher reads with gh after each fetch and takes off once the build is
+//! queued. [`Daemon::queue_pending`] queues every branch nobody built.
+//!
 //! One daemon serves every project on the machine ([`crate::registry`]):
 //! each project added is one [`Daemon`], in `~/.bana/<prefix>`, and one
 //! runner runs their builds, one at a time.
@@ -65,7 +70,7 @@
 //! The settings are `key = value` lines; `#` starts a comment. A key not
 //! below is an error. A project runs with the machine's file,
 //! `~/.bana/daemon.d/settings` (`bana daemon install` writes it), then its
-//! own, whose machine keys (port to bana_commit, but path) are left out
+//! own, whose machine keys (port to command, but path) are left out
 //! ([`settings_text`]).
 //!
 //! The project's:
@@ -83,6 +88,8 @@
 //!   daemon.timeout    120: minutes of awake time a build may take (`90s`: seconds)
 //!   daemon.supersede  queued, or running: a newer push cancels its ref's build
 //!   daemon.token      gh (the jobs' GITHUB_TOKEN is gh's), or none (empty)
+//!   daemon.label      bana: the label that queues a pull request's branch, at
+//!                     daemon.tier or, as bana:nightly, another (none: no label)
 //!   fix.rounds        5: rounds a fix may run after round 0 (More rounds adds as many)
 //!   fix.token         none (rounds get an empty token and act's offline mode), or gh
 //!   checkout          the owner's checkout (absolute), where Fix with Claude
@@ -112,6 +119,8 @@
 //!   git gh docker caffeinate bash   the programs (default: found on path)
 //!   script            the bin/bana builds run (daemon.d/bin/bana)
 //!   bana_commit       the bana commit the snapshot is of, for a fix's brief
+//!   command           a release's `bana` command: the daemon updates itself
+//!                     with it (none for a checkout's daemon)
 //!   retry recheck grace publish_timeout   seconds (`500ms`: milliseconds):
 //!                     the first wait after a failed post (5), how often a held
 //!                     queue looks again (10), between SIGTERM and SIGKILL (5),
@@ -128,7 +137,7 @@ use crate::release::{self, Release};
 use crate::rounds::{self, Ask, Round, RoundBuild, Rounds};
 use crate::sweep;
 use crate::watch::{
-    self, Action, Built, Heads, Project, Pushed, Request, Rules, Supersede, Trigger,
+    self, Action, Built, Heads, Pending, Project, Pushed, Request, Rules, Supersede, Trigger,
 };
 use crate::{valid_repo, valid_tier, valid_workflow};
 use serde::{Deserialize, Serialize};
@@ -171,6 +180,12 @@ pub const INTERRUPTED: &str = "interrupted (bana restarted)";
 /// builds (and nothing else is queued).
 pub const PAUSED: &str = "paused";
 
+/// The labels are listed from this long (seconds) before the last listing:
+/// GitHub's clock and this machine's may differ.
+const LABEL_OVERLAP: i64 = 600;
+/// How long a build added by hand waits for the fetch before it.
+const FETCH_WAIT: Duration = Duration::from_secs(90);
+
 /// The project's keys, in `<prefix>/daemon/settings` (`bana add`).
 pub const PROJECT_KEYS: &[&str] = &[
     "repo",
@@ -186,6 +201,7 @@ pub const PROJECT_KEYS: &[&str] = &[
     "daemon.timeout",
     "daemon.supersede",
     "daemon.token",
+    "daemon.label",
     "fix.rounds",
     "fix.token",
     "checkout",
@@ -213,6 +229,7 @@ pub const MACHINE_KEYS: &[&str] = &[
     "bash",
     "script",
     "bana_commit",
+    "command",
     "retry",
     "recheck",
     "ladder",
@@ -318,6 +335,8 @@ pub struct Settings {
     pub poll: Duration,
     pub timeout: Duration,
     pub token: JobToken,
+    /// `daemon.label`: the pull request label that queues a build.
+    pub label: Option<String>,
     /// `fix.rounds`: rounds a fix may run after round 0.
     pub fix_rounds: u32,
     /// `fix.token`: the rounds' GITHUB_TOKEN; an empty one also runs act offline.
@@ -440,6 +459,11 @@ impl Settings {
             "none" => JobToken::Empty,
             _ => return Err(bad("daemon.token", "gh or none")),
         };
+        let label = match get("daemon.label").unwrap_or("bana") {
+            "none" => None,
+            l if valid_tier(l) => Some(l.to_string()),
+            _ => return Err(bad("daemon.label", "letters, digits, '_' and '-', or none")),
+        };
         let fix_rounds = match get("fix.rounds").unwrap_or("5").parse::<u32>() {
             Ok(n) if (1..=100).contains(&n) => n,
             _ => return Err(bad("fix.rounds", "a number from 1 to 100")),
@@ -491,6 +515,7 @@ impl Settings {
             home_set,
             recheck,
             path: _,
+            command: _,
         } = Machine::from(&kv, &env)?;
         let wait = |k: &str, d: u64| {
             get(k)
@@ -525,6 +550,7 @@ impl Settings {
             poll,
             timeout,
             token,
+            label,
             fix_rounds,
             fix_token,
             release_repo,
@@ -570,6 +596,15 @@ impl Settings {
     /// public one): their notes link nothing of `repo`.
     pub fn public_release(&self) -> Option<&str> {
         (!self.release_repo.eq_ignore_ascii_case(&self.repo)).then_some(self.release_repo.as_str())
+    }
+
+    /// Whether `tier` is one of the settings' (the empty one when they have none).
+    fn known_tier(&self, tier: &str) -> Result<(), String> {
+        if self.tiers.iter().any(|t| t == tier) || self.tiers.is_empty() && tier.is_empty() {
+            Ok(())
+        } else {
+            Err(format!("tier: one of {}", self.tiers.join(", ")))
+        }
     }
 
     /// Whether `req` builds on split.repo's GitHub Actions: `split.ci =
@@ -731,8 +766,11 @@ pub struct Machine {
     pub home_set: bool,
     /// How often a held queue looks again.
     pub recheck: Duration,
-    /// PATH for what the daemon runs itself (the release check's curl).
+    /// PATH for what the daemon runs itself (the release check's curl, an
+    /// upgrade).
     pub path: String,
+    /// The release's `bana` command, which upgrades it ([`crate::upgrade`]).
+    pub command: Option<PathBuf>,
 }
 
 impl Machine {
@@ -786,6 +824,7 @@ impl Machine {
                 .map(String::from)
                 .or_else(|| env.get("PATH").cloned())
                 .unwrap_or_else(|| "/usr/bin:/bin".into()),
+            command: get("command").filter(|c| !c.is_empty()).map(PathBuf::from),
         })
     }
 }
@@ -972,8 +1011,9 @@ struct Inner {
     waiting: Option<String>,
     /// The last [`Posting::seq`] handed out.
     seq: u64,
-    /// Polls done, for tests.
+    /// Fetches done, and whether one runs now ([`Daemon::fetch`]).
     polls: u64,
+    polling: bool,
     stopping: bool,
     /// releases/<tag>.json, by tag ([`crate::release`]).
     releases: BTreeMap<String, Release>,
@@ -1134,6 +1174,7 @@ impl Daemon {
                 waiting: None,
                 seq,
                 polls: 0,
+                polling: false,
                 stopping: false,
                 releases,
             }),
@@ -1350,10 +1391,7 @@ impl Daemon {
     /// at `tier`, at the front of the queue; with `job`, only that job and the
     /// jobs it needs (`bana ci -j`).
     pub fn run_now(&self, git_ref: &str, tier: &str, job: Option<&str>) -> Result<u64, String> {
-        let s = &self.0.settings;
-        if !(s.tiers.iter().any(|t| t == tier) || s.tiers.is_empty() && tier.is_empty()) {
-            return Err(format!("tier: one of {}", s.tiers.join(", ")));
-        }
+        self.0.settings.known_tier(tier)?;
         let mut inner = self.0.lock();
         let (git_ref, sha) = [
             git_ref.to_string(),
@@ -1378,6 +1416,187 @@ impl Daemon {
         drop(inner);
         self.0.run.notify_one();
         Ok(id)
+    }
+
+    /// Fetches, and waits until that is done: a push made just before is seen.
+    async fn fetch(&self) -> Result<(), String> {
+        let want = {
+            let inner = self.0.lock();
+            // One that runs now may have asked GitHub before that push.
+            inner.polls + 1 + u64::from(inner.polling)
+        };
+        self.0.poll.notify_one();
+        let since = Instant::now();
+        loop {
+            {
+                let inner = self.0.lock();
+                if inner.polls >= want {
+                    return match &inner.watcher.fetch_error {
+                        Some(e) => Err(format!("cannot fetch {}: {e}", self.0.settings.repo)),
+                        None => Ok(()),
+                    };
+                }
+                if inner.stopping || since.elapsed() > FETCH_WAIT {
+                    return Err(format!("{} was not fetched", self.0.settings.repo));
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    /// Adds a build of `git_ref`'s head (`main`, or `refs/heads/main`), as
+    /// fetched now, at the back of the queue: at `tier`, else the one its
+    /// pushes run. It runs even if that commit was built; one that waits or
+    /// runs already is given instead (`true`). `asked`: who asked, when not
+    /// the owner here, for whom only the branches the rules take build.
+    pub async fn queue_build(
+        &self,
+        git_ref: &str,
+        tier: Option<&str>,
+        asked: Option<&str>,
+    ) -> Result<(u64, bool), String> {
+        self.fetch().await?;
+        let s = &self.0.settings;
+        let mut inner = self.0.lock();
+        let (git_ref, sha) = [
+            git_ref.to_string(),
+            format!("refs/heads/{git_ref}"),
+            format!("refs/tags/{git_ref}"),
+        ]
+        .into_iter()
+        .find_map(|r| inner.state.heads.get(&r).map(|sha| (r, sha.clone())))
+        .ok_or_else(|| format!("no branch or tag {git_ref} on {}: push it first", s.repo))?;
+        let rule = s.rules.tier_for(&git_ref);
+        if asked.is_some() && (rule.is_none() || watch::is_tag(&git_ref)) {
+            return Err(format!(
+                "{} is not a branch daemon.branches builds here: only the owner can queue it",
+                watch::short_ref(&git_ref)
+            ));
+        }
+        let tier = match (tier, rule) {
+            (Some(t), _) => t.to_string(),
+            (None, Some(t)) => t.to_string(),
+            (None, None) if watch::is_tag(&git_ref) => s.rules.tag_tier.clone(),
+            (None, None) => s.rules.tier.clone(),
+        };
+        s.known_tier(&tier)?;
+        let queued = self.0.queue_one(
+            &mut inner,
+            Request {
+                trigger: Trigger::Queue,
+                git_ref,
+                sha,
+                tier,
+                asked: asked.map(String::from),
+                ..Request::default()
+            },
+        );
+        drop(inner);
+        self.0.run.notify_one();
+        Ok(queued)
+    }
+
+    /// The branches nobody built, the oldest head first ([`watch::pending`]),
+    /// but not a head with a skip marker, or without the workflow.
+    pub async fn pending(&self) -> Result<Vec<Pending>, String> {
+        let s = &self.0;
+        let format = format!("--format={}", watch::BRANCHES_FORMAT);
+        let refs = "refs/remotes/origin";
+        let listing = s
+            .git(&["for-each-ref", "--sort=committerdate", &format, refs], 30)
+            .await?;
+        // A clone whose default branch is unknown leaves no branch out as merged.
+        let head = "refs/remotes/origin/HEAD";
+        let merged = format!("--merged={head}");
+        let merged = s
+            .git(&["for-each-ref", &merged, "--format=%(refname)", refs], 30)
+            .await
+            .unwrap_or_default();
+        let default = s
+            .git(&["symbolic-ref", "--quiet", head], 30)
+            .await
+            .unwrap_or_default();
+        let default = default.trim().trim_start_matches("refs/remotes/origin/");
+        let found = {
+            let inner = s.lock();
+            watch::pending(
+                &listing,
+                &merged,
+                default,
+                &s.settings.rules,
+                &built(&inner.records),
+                &busy(&inner),
+            )
+        };
+        let mut out = Vec::new();
+        for p in found {
+            let head = s.read_head(&p.sha).await?;
+            if head.workflow && !watch::has_skip_marker(&head.message) {
+                out.push(p);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Queues every branch nobody built, as if it were pushed now, the oldest
+    /// head first: a newer push replaces its build, and a pause holds it.
+    pub async fn queue_pending(&self) -> Result<Vec<(u64, Pending)>, String> {
+        let found = self.pending().await?;
+        let mut inner = self.0.lock();
+        let mut out = Vec::new();
+        for p in found {
+            // It moved, or was queued or built, while git was read.
+            let still = inner.state.heads.get(&p.git_ref) == Some(&p.sha)
+                && !built(&inner.records).contains(&p.sha, &p.tier)
+                && !busy(&inner)
+                    .iter()
+                    .any(|q| q.is_whole() && q.sha == p.sha && q.tier == p.tier);
+            if !still {
+                continue;
+            }
+            let id = self.0.enqueue(
+                &mut inner,
+                Request {
+                    git_ref: p.git_ref.clone(),
+                    sha: p.sha.clone(),
+                    tier: p.tier.clone(),
+                    ..Request::default()
+                },
+                false,
+            );
+            out.push((id, p));
+        }
+        drop(inner);
+        self.0.run.notify_one();
+        Ok(out)
+    }
+
+    /// The queued builds in the order they run, each with whether the
+    /// project's pause holds it.
+    pub fn line(&self) -> Vec<(Request, bool)> {
+        let inner = self.0.lock();
+        inner
+            .state
+            .queue
+            .iter()
+            .filter_map(|id| inner.records.get(id))
+            .map(|r| {
+                let held = inner.state.paused && r.request.is_held_by_pause();
+                (r.request.clone(), held)
+            })
+            .collect()
+    }
+
+    /// What build `id` was asked to build.
+    pub fn request(&self, id: u64) -> Option<Request> {
+        self.0.lock().records.get(&id).map(|r| r.request.clone())
+    }
+
+    /// The place of the build that would start next ([`Request::place`]).
+    pub fn next_place(&self) -> Option<(u8, i64)> {
+        let inner = self.0.lock();
+        let id = next_up(&inner)?;
+        inner.records.get(&id).map(|r| r.request.place())
     }
 
     /// A new build of a build's commit, tier, before and job (a one-job build's),
@@ -2100,6 +2319,13 @@ impl Daemon {
         Some((id, watch::short_ref(&r.request.git_ref).to_string()))
     }
 
+    /// Whether a release's publish runs: bana is not restarted under it.
+    pub(crate) fn publishing(&self) -> bool {
+        let inner = self.0.lock();
+        let mut all = inner.releases.values();
+        all.any(|r| r.state == release::State::Publishing)
+    }
+
     /// Whether `other` is this same daemon (not one started again).
     pub fn same(&self, other: &Daemon) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
@@ -2225,6 +2451,7 @@ impl Shared {
             sha: r.request.sha.clone(),
             tier: r.request.tier.clone(),
             trigger: r.request.trigger.as_str().to_string(),
+            asked: r.request.asked.clone(),
             job: r.request.job.clone().filter(|_| r.request.is_partial()),
             attempt: r.request.attempt,
             state: b.state,
@@ -2324,7 +2551,7 @@ impl Shared {
                         if fix {
                             !r.request.is_fix()
                         } else {
-                            r.request.trigger == Trigger::Push
+                            matches!(r.request.trigger, Trigger::Push | Trigger::Queue)
                         }
                     })
                 })
@@ -2337,6 +2564,18 @@ impl Shared {
         self.release_queued(inner, id);
         self.publish(inner);
         id
+    }
+
+    /// Queues `req` at the back, unless that ref's head waits or runs at that
+    /// tier already: then that build's id, and true.
+    fn queue_one(&self, inner: &mut Inner, req: Request) -> (u64, bool) {
+        let there = busy(inner).into_iter().find(|q| {
+            q.is_whole() && (&q.git_ref, &q.sha, &q.tier) == (&req.git_ref, &req.sha, &req.tier)
+        });
+        match there {
+            Some(q) => (q.id, true),
+            None => (self.enqueue(inner, req, false), false),
+        }
     }
 
     /// Takes a queued build out: it never ran, so it leaves nothing behind. A
@@ -2470,6 +2709,7 @@ impl Shared {
                 let req = Request {
                     trigger: Trigger::Retry,
                     attempt: 2,
+                    label: None,
                     ..rec.request.clone()
                 };
                 let new = self.enqueue(inner, req, true);
@@ -3342,14 +3582,169 @@ impl Shared {
         let mut tick = tokio::time::interval_at(first, self.settings.poll);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut stop = self.stop.subscribe();
+        // When the labels were last listed: only what changed since is asked for.
+        let mut listed = None;
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
                 _ = self.poll.notified() => {}
                 _ = stop.changed() => return,
             }
+            self.lock().polling = true;
             self.poll_once().await;
-            self.lock().polls += 1;
+            let fetched = {
+                let mut inner = self.lock();
+                (inner.polling, inner.polls) = (false, inner.polls + 1);
+                inner.watcher.fetch_error.is_none() && !inner.stopping
+            };
+            if let (Some(label), true) = (&self.settings.label, fetched) {
+                let at = now();
+                let done = self.take_labels(label, listed).await;
+                if done.is_ok() {
+                    listed = Some(at);
+                }
+                let mut inner = self.lock();
+                if inner.watcher.label_error != done.clone().err() {
+                    if let Err(e) = &done {
+                        eprintln!("bana daemon: {}: labels: {e}", self.settings.prefix);
+                    }
+                    inner.watcher.label_error = done.err();
+                    self.publish(&inner);
+                }
+            }
+        }
+    }
+
+    /// The jobs asked for on GitHub: each open pull request labelled `label`
+    /// (its branch at `daemon.tier`) or `label:TIER` has its head queued, then
+    /// the label goes, which is how the pull request shows bana took it. Until
+    /// GitHub says it is gone, the build remembers it ([`Request::label`]), so
+    /// a restart in between queues nothing twice. A label bana cannot take (a
+    /// fork's branch, one `daemon.branches` leaves out, no such tier) stays,
+    /// and *Pushes not built* says why. `listed`: when the labels were last
+    /// listed (none: every open pull request is asked for).
+    async fn take_labels(&self, label: &str, listed: Option<i64>) -> Result<(), String> {
+        let left: Vec<(String, String)> = {
+            let inner = self.lock();
+            let marked = |r: &Record| Some((r.request.asked.clone()?, r.request.label.clone()?));
+            inner.records.values().filter_map(marked).collect()
+        };
+        for (pull, name) in left {
+            self.unlabel(pull.trim_start_matches('#'), &name).await?;
+        }
+        let repo = &self.settings.repo;
+        let mut path =
+            format!("repos/{repo}/issues?state=open&sort=updated&direction=desc&per_page=100");
+        if let Some(at) = listed {
+            path.push_str(&format!("&since={}", actlog::utc(at - LABEL_OVERLAP)));
+        }
+        // The label is a word (Settings::parse), so it needs no quoting here.
+        let query = format!(
+            ".[] | select(.pull_request) | .number as $n | .labels[].name | select(. == \"{label}\" or startswith(\"{label}:\")) | \"\\($n) \\(.)\""
+        );
+        let listing = self.gh_api(&["--paginate", &path, "--jq", &query]).await?;
+        for line in listing.lines() {
+            if let Some((pull, name)) = line.split_once(' ') {
+                self.take_label(label, pull, name).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Queues what label `name` on pull request `pull` asks for, then takes it off.
+    async fn take_label(&self, label: &str, pull: &str, name: &str) -> Result<(), String> {
+        let s = &self.settings;
+        let path = format!("repos/{}/pulls/{pull}", s.repo);
+        let query = r#""\(.head.repo.full_name) \(.head.sha) \(.head.ref)""#;
+        let head = self.gh_api(&[&path, "--jq", query]).await?;
+        let mut head = head.trim().splitn(3, ' ');
+        let (Some(from), Some(sha), Some(branch)) = (head.next(), head.next(), head.next()) else {
+            return Err(format!("#{pull}: GitHub named no head"));
+        };
+        let git_ref = format!("refs/heads/{branch}");
+        let tier = name
+            .strip_prefix(label)
+            .and_then(|t| t.strip_prefix(':'))
+            .unwrap_or(&s.rules.tier);
+        let why = if !from.eq_ignore_ascii_case(&s.repo) {
+            Some("from a fork".to_string())
+        } else if s.rules.tier_for(&git_ref).is_none() {
+            Some("not in daemon.branches".to_string())
+        } else {
+            s.known_tier(tier).err()
+        };
+        {
+            let mut inner = self.lock();
+            let inner = &mut *inner;
+            if let Some(why) = why {
+                let why = format!("label {name} on #{pull}: {why}");
+                let said = |k: &Skipped| k.why == why && k.sha == sha;
+                if !inner.state.skipped.iter().any(said) {
+                    skipped(&mut inner.state, git_ref, sha.to_string(), &why);
+                    self.save_state(&inner.state);
+                    self.publish(inner);
+                }
+                return Ok(());
+            }
+            // Pushed to since the fetch: the next one has it, and the label waits.
+            if inner.state.heads.get(&git_ref).map(String::as_str) != Some(sha) {
+                return Ok(());
+            }
+            let (id, there) = self.queue_one(
+                inner,
+                Request {
+                    trigger: Trigger::Queue,
+                    git_ref,
+                    sha: sha.to_string(),
+                    tier: tier.to_string(),
+                    asked: Some(format!("#{pull}")),
+                    label: Some(name.to_string()),
+                    ..Request::default()
+                },
+            );
+            if !there {
+                eprintln!("bana daemon: build {id} queued: label {name} on #{pull}");
+            }
+        }
+        self.run.notify_one();
+        self.unlabel(pull, name).await
+    }
+
+    /// Takes label `name` off pull request `pull`; its builds forget it once
+    /// GitHub says it is gone (now, or before).
+    async fn unlabel(&self, pull: &str, name: &str) -> Result<(), String> {
+        let path = format!(
+            "repos/{}/issues/{pull}/labels/{}",
+            self.settings.repo,
+            url_encode(name)
+        );
+        match self.gh_api(&["-X", "DELETE", &path]).await {
+            Err(e) if !e.contains("HTTP 404") => {
+                return Err(format!("{name} stays on #{pull}: {e}"));
+            }
+            _ => {}
+        }
+        let asked = format!("#{pull}");
+        let mut inner = self.lock();
+        for r in inner.records.values_mut() {
+            let q = &mut r.request;
+            if q.asked.as_ref() == Some(&asked) && q.label.as_deref() == Some(name) {
+                q.label = None;
+                self.save(r);
+            }
+        }
+        Ok(())
+    }
+
+    /// `gh api args`: what it printed, or what it said went wrong.
+    async fn gh_api(&self, args: &[&str]) -> Result<String, String> {
+        let s = &self.settings;
+        let args = [&["api"], args].concat();
+        let o = self.output(&s.gh, &args, &s.dir, 30).await?;
+        if o.status.success() {
+            Ok(String::from_utf8_lossy(&o.stdout).into_owned())
+        } else {
+            Err(failure(&o))
         }
     }
 
@@ -3546,7 +3941,7 @@ impl Shared {
 
     /// The next build, once its gates are open (not a push while paused,
     /// Docker up, the lock ours): it is now the running one, and the lock is
-    /// held for it. The registry's runner calls it for each project in turn.
+    /// held for it. The registry's runner asks the project whose build is next in line first.
     async fn next_build(&self) -> Option<(u64, mpsc::UnboundedReceiver<String>)> {
         let id = {
             let mut inner = self.lock();
@@ -5100,20 +5495,31 @@ async fn claim(dir: &Path) -> Result<std::fs::File, String> {
 /// or one asked for by hand, always).
 fn retry_eligible(r: &Request, heads: &Heads) -> bool {
     r.attempt < 2
-        && (matches!(r.trigger, Trigger::Manual | Trigger::Rerun | Trigger::Fix)
-            || watch::is_tag(&r.git_ref)
+        && (matches!(
+            r.trigger,
+            Trigger::Manual | Trigger::Rerun | Trigger::Fix | Trigger::Queue
+        ) || watch::is_tag(&r.git_ref)
             || heads.get(&r.git_ref) == Some(&r.sha))
 }
 
 /// The queued build to start next: the first, or while the owner has paused
-/// automatic builds, the first that is not a push (or a push's retry).
+/// automatic builds, the first that does not wait for that.
 fn next_up(inner: &Inner) -> Option<u64> {
     inner.state.queue.iter().copied().find(|id| {
         !inner.state.paused
-            || inner.records.get(id).is_some_and(|r| {
-                r.request.is_fix() || matches!(r.request.trigger, Trigger::Manual | Trigger::Rerun)
-            })
+            || inner
+                .records
+                .get(id)
+                .is_some_and(|r| !r.request.is_held_by_pause())
     })
+}
+
+/// What waits in the queue, and what runs.
+fn busy(inner: &Inner) -> Vec<Request> {
+    let running = inner.running.as_ref().map(|r| &r.id);
+    let ids = inner.state.queue.iter().chain(running);
+    ids.filter_map(|id| Some(inner.records.get(id)?.request.clone()))
+        .collect()
 }
 
 /// A full commit or tree id: 40 or 64 hex digits.
@@ -5266,7 +5672,7 @@ fn free_port() -> Option<u16> {
         .ok()
 }
 
-fn now() -> i64 {
+pub(crate) fn now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -5425,7 +5831,10 @@ exit 0
     /// refuses a target_url as GitHub would (422); `gh-422` refuses statuses
     /// for the commit it names. `release …` goes to tests/stand-ins/gh, with
     /// its releases in `releases/` and its log in `gh-release.log`; `gh-fail-at`
-    /// and `gh-slow` say its FAKE_GH_FAIL_AT and FAKE_GH_SLOW.
+    /// and `gh-slow` say its FAKE_GH_FAIL_AT and FAKE_GH_SLOW. The open pull
+    /// requests' labels are `labels` (`7 bana` a line), and `pull.7` is
+    /// request 7's head (`o/r <sha> <branch>`); `gh-labels-stay` refuses to
+    /// take one off. Those calls go to `gh-labels.log`.
     const GH: &str = "#!/bin/sh
 ctl='CTL'
 if [ \"$1 $2\" = 'auth token' ]; then echo gho_fromgh; exit 0; fi
@@ -5443,6 +5852,17 @@ case \"$*\" in *target_url=*)
     echo 'gh: Validation Failed (HTTP 422)' >&2
     exit 1
   fi ;;
+esac
+case \"$*\" in
+  *'/issues?'*) echo \"$*\" >>\"$ctl/gh-labels.log\"; cat \"$ctl/labels\" 2>/dev/null; exit 0 ;;
+  */pulls/*) n=${2##*/}; cat \"$ctl/pull.$n\"; exit ;;
+  *'-X DELETE '*/labels/*)
+    echo \"$*\" >>\"$ctl/gh-labels.log\"
+    [ -e \"$ctl/gh-labels-stay\" ] && { echo 'gh: Server Error (HTTP 502)' >&2; exit 1; }
+    n=${4#*/issues/}; n=${n%%/*}; l=$(echo \"${4##*/}\" | sed 's/%3A/:/')
+    grep -qx \"$n $l\" \"$ctl/labels\" || { echo 'gh: Label does not exist (HTTP 404)' >&2; exit 1; }
+    grep -vx \"$n $l\" \"$ctl/labels\" >\"$ctl/labels.new\"
+    mv \"$ctl/labels.new\" \"$ctl/labels\"; echo '[]'; exit 0 ;;
 esac
 line=
 for a in \"$@\"; do line=\"$line$a\t\"; done
@@ -5588,6 +6008,27 @@ exec git \"$@\"
             git(&self.work, &["add", "-A"]);
             git(&self.work, &["commit", "-q", "-m", message]);
             git(&self.work, &["rev-parse", "HEAD"])
+        }
+
+        /// The checkout's HEAD again, as committed at `at` (Unix seconds).
+        fn dated(&self, at: i64) -> String {
+            let ok = Std::new("git")
+                .args(["-c", "user.name=Ada", "-c", "user.email=ada@example.com"])
+                .args(["commit", "-q", "--amend", "--no-edit"])
+                .current_dir(&self.work)
+                .env("GIT_COMMITTER_DATE", format!("{at} +0000"))
+                .status()
+                .unwrap();
+            assert!(ok.success());
+            git(&self.work, &["rev-parse", "HEAD"])
+        }
+
+        /// Puts label `name` on pull request `n`, for `branch` at `sha` in `from`.
+        fn label(&self, n: u64, name: &str, from: &str, branch: &str, sha: &str) {
+            let labels = self.read("labels") + &format!("{n} {name}\n");
+            std::fs::write(self.ctl.join("labels"), labels).unwrap();
+            let head = format!("{from} {sha} {branch}\n");
+            std::fs::write(self.ctl.join(format!("pull.{n}")), head).unwrap();
         }
 
         /// Tags the checkout's HEAD (annotated), or moves the tag there, and pushes it.
@@ -5812,6 +6253,12 @@ exec git \"$@\"
             (s.rules.supersede, s.rules.tags.clone()),
             (Supersede::Running, vec!["v*".to_string()])
         );
+        assert_eq!(s.label.as_deref(), Some("bana"));
+        for (label, want) in [("none", None), ("ci-mac", Some("ci-mac"))] {
+            let text = format!("repo = o/r\nprefix = w\ndaemon.label = {label}\n");
+            let s = Settings::parse(&text, dir, env.clone()).unwrap();
+            assert_eq!(s.label.as_deref(), want);
+        }
         let child: BTreeMap<String, String> = s.child_env(7).into_iter().collect();
         assert_eq!(child.get("BANA_BUILD").map(String::as_str), Some("wid-7"));
         assert_eq!(child.get("BANA_HOME").map(String::as_str), Some("/h"));
@@ -5856,6 +6303,10 @@ exec git \"$@\"
             (
                 "repo = o/r\nprefix = w\ndaemon.supersede = always\n",
                 "daemon.supersede",
+            ),
+            (
+                "repo = o/r\nprefix = w\ndaemon.label = please build\n",
+                "daemon.label",
             ),
             (
                 "repo = o/r\nprefix = w\ncheckout = src/example\n",
@@ -6036,6 +6487,7 @@ exec git \"$@\"
             waiting: None,
             seq: 6,
             polls: 0,
+            polling: false,
             stopping: false,
             releases: BTreeMap::new(),
         };
@@ -6916,6 +7368,311 @@ exec git \"$@\"
         std::fs::write(&flag, "").unwrap();
         let d = start_with(s).await;
         assert!(d.paused());
+        d.shutdown().await;
+        p.remove();
+    }
+
+    /// The queue, in order: each build's id, ref, tier, trigger and who asked.
+    fn queue(d: &Daemon) -> Vec<(u64, String, String, String, Option<String>)> {
+        let q = d.summary().queue;
+        q.into_iter()
+            .map(|q| (q.id, q.git_ref, q.tier, q.trigger, q.asked))
+            .collect()
+    }
+
+    fn queued(
+        id: u64,
+        r: &str,
+        tier: &str,
+        trigger: &str,
+        asked: Option<&str>,
+    ) -> (u64, String, String, String, Option<String>) {
+        let asked = asked.map(String::from);
+        (id, r.into(), tier.into(), trigger.into(), asked)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_build_added_to_the_queue_waits_its_turn() {
+        let p = Project::new("add");
+        let extra = "daemon.branches = * !scratch/*\ndaemon.tags = v*\n";
+        let d = start(&p, extra).await;
+        d.set_paused(true);
+        p.commit("pass", "a");
+        p.push("main");
+        poll(&d).await;
+
+        // A push made just before: the fetch is part of adding it.
+        let side = p.commit("pass", "side");
+        p.push("side");
+        p.push("scratch/x");
+        p.tag("v1.0.0");
+        assert_eq!(
+            d.queue_build("side", Some("nightly"), None).await,
+            Ok((4, false))
+        );
+        // The tag's build and the pushes came with that fetch; the nightly is last.
+        let q = queue(&d);
+        assert_eq!(q.last(), Some(&queued(4, "side", "nightly", "queue", None)));
+        assert_eq!(q[0], queued(1, "main", "quick", "push", None), "{q:?}");
+        assert_eq!(q.len(), 4, "{q:?}");
+        assert_eq!(d.0.lock().records[&4].request.sha, side);
+
+        // Twice is once, whoever asks; the pushes' tier is the default.
+        let claude = Some("Claude");
+        assert_eq!(
+            d.queue_build("refs/heads/side", Some("nightly"), claude)
+                .await,
+            Ok((4, true))
+        );
+        assert_eq!(d.queue_build("main", None, claude).await, Ok((1, true)));
+        assert_eq!(
+            d.queue_build("main", Some("nightly"), claude).await,
+            Ok((5, false))
+        );
+        // The owner may queue what the rules leave out. Claude may not, nor a tag.
+        assert_eq!(d.queue_build("scratch/x", None, None).await, Ok((6, false)));
+        for r in ["scratch/x", "v1.0.0"] {
+            let e = d.queue_build(r, None, claude).await.unwrap_err();
+            assert!(e.contains(r) && e.contains("only the owner"), "{e}");
+        }
+        let e = d.queue_build("nope", None, None).await.unwrap_err();
+        assert!(e.contains("no branch or tag nope on o/r"), "{e}");
+        let e = d
+            .queue_build("main", Some("weekly"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(e, "tier: one of quick, nightly");
+
+        // All of them wait for the pause; Run now goes before them, and runs.
+        let line = d.line();
+        assert_eq!(line.len(), 6);
+        assert!(line.iter().all(|(_, held)| *held));
+        assert_eq!(d.next_place(), None);
+        let now = d.run_now("side", "quick", None).unwrap();
+        assert_eq!(finished(&d, now).await.build.state, BuildState::Success);
+        // side's push is built now; what was added at that commit is not dropped.
+        let left: Vec<u64> = d.line().iter().map(|(r, _)| r.id).collect();
+        assert_eq!(left, [1, 3, 4, 5, 6]);
+        d.set_paused(false);
+        let last = finished(&d, 5).await;
+        assert_eq!(last.build.state, BuildState::Success);
+        assert_eq!(last.request.asked.as_deref(), claude);
+        let last = finished(&d, 6).await;
+        assert_eq!(last.request.trigger, Trigger::Queue);
+        // A commit built already runs again when it is added.
+        assert_eq!(
+            d.queue_build("side", Some("nightly"), None).await,
+            Ok((8, false))
+        );
+        assert_eq!(finished(&d, 8).await.build.state, BuildState::Success);
+        // One job of it that runs is not the commit's build.
+        p.set("hold", true);
+        assert_eq!(d.run_now("side", "quick", Some("plan")), Ok(9));
+        until("the one-job build", || d.running().is_some()).await;
+        let whole = d.queue_build("side", Some("quick"), None).await;
+        assert_eq!(whole, Ok((10, false)));
+        p.set("hold", false);
+        assert_eq!(finished(&d, 10).await.build.state, BuildState::Success);
+
+        // GitHub does not answer: nothing is queued on what was fetched before.
+        let origin = p.root.join("origin.git");
+        std::fs::rename(&origin, p.root.join("away.git")).unwrap();
+        let e = d.queue_build("main", None, None).await.unwrap_err();
+        assert!(e.starts_with("cannot fetch o/r: "), "{e}");
+        assert!(d.line().is_empty());
+        d.shutdown().await;
+        p.remove();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn every_pending_branch_is_queued_the_oldest_first() {
+        let p = Project::new("pending");
+        // All there before bana: the first fetch only records them.
+        p.commit("pass", "merged work");
+        p.push("merged");
+        p.push("main");
+        let mut want = Vec::new();
+        for (branch, message, at) in [
+            ("newer", "newer", 1_790_000_300),
+            ("older", "older", 1_790_000_100),
+            ("scratch/x", "left out by the rules", 1_790_000_050),
+            ("wip", "wip [skip ci]", 1_790_000_060),
+            ("middle", "middle", 1_790_000_200),
+        ] {
+            git(&p.work, &["checkout", "-q", "--detach", "origin/main"]);
+            p.commit("pass", message);
+            let sha = p.dated(at);
+            p.push(branch);
+            want.push((at, branch, sha));
+        }
+        git(&p.work, &["checkout", "-q", "--detach", "origin/main"]);
+        git(&p.work, &["rm", "-q", "-r", ".github"]);
+        git(&p.work, &["commit", "-q", "-m", "no workflow"]);
+        p.push("bare");
+        p.tag("v0.1.0");
+        let extra = "daemon.branches = * !scratch/*\ndaemon.tags = v*\n";
+        let s = p.settings(extra);
+        let d = start_with(s.clone()).await;
+        assert!(d.line().is_empty());
+        d.set_paused(true);
+
+        want.retain(|(_, b, _)| ["older", "middle", "newer"].contains(b));
+        want.sort();
+        let names = |l: &[Pending]| -> Vec<(i64, String, String)> {
+            l.iter()
+                .map(|p| {
+                    assert_eq!(p.tier, "quick");
+                    (
+                        p.at,
+                        watch::short_ref(&p.git_ref).to_string(),
+                        p.sha.clone(),
+                    )
+                })
+                .collect()
+        };
+        let mut found = names(&d.pending().await.unwrap());
+        // main's own head was never built either; it was committed now.
+        let main = found.pop().unwrap();
+        assert_eq!(main.1, "main");
+        let want: Vec<(i64, String, String)> = want
+            .into_iter()
+            .map(|(at, b, sha)| (at, b.to_string(), sha))
+            .collect();
+        assert_eq!(found, want);
+
+        let made = d.queue_pending().await.unwrap();
+        assert_eq!(made.iter().map(|m| m.0).collect::<Vec<_>>(), [1, 2, 3, 4]);
+        let order = [
+            queued(1, "older", "quick", "push", None),
+            queued(2, "middle", "quick", "push", None),
+            queued(3, "newer", "quick", "push", None),
+            queued(4, "main", "quick", "push", None),
+        ];
+        assert_eq!(queue(&d), order);
+        // Nothing is left to queue, and nothing is queued twice.
+        assert_eq!(d.pending().await.unwrap(), []);
+        assert_eq!(d.queue_pending().await.unwrap(), []);
+
+        // The daemon dies with them waiting, and one more comes meanwhile:
+        // the next one has them all, in the same order, and runs them in it.
+        d.crash();
+        git(&p.work, &["checkout", "-q", "--detach", "origin/older"]);
+        p.commit("pass", "older, again");
+        p.push("later");
+        let d = start_with(s).await;
+        let mut line = order.to_vec();
+        line.push(queued(5, "later", "quick", "push", None));
+        assert_eq!(queue(&d), line);
+        d.set_paused(false);
+        let mut started = Vec::new();
+        for id in 1..=5 {
+            let r = finished(&d, id).await;
+            assert_eq!(r.build.state, BuildState::Success);
+            started.push(r.build.started_at);
+        }
+        assert!(started.is_sorted(), "{started:?}");
+        assert_eq!(d.pending().await.unwrap(), []);
+        d.shutdown().await;
+        p.remove();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_label_on_a_pull_request_queues_its_branch_once() {
+        let p = Project::new("label");
+        let s = p.settings("daemon.branches = * !scratch/*\n");
+        let d = start_with(s.clone()).await;
+        d.set_paused(true);
+        let a = p.commit("pass", "a");
+        p.push("side");
+        p.push("scratch/x");
+        poll(&d).await;
+        let push = queued(1, "side", "quick", "push", None);
+        assert_eq!(queue(&d), std::slice::from_ref(&push));
+
+        // One that waits already, one at another tier, and three that stay.
+        p.label(7, "bana", "o/r", "side", &a);
+        p.label(8, "bana:nightly", "o/r", "side", &a);
+        p.label(9, "bana", "fork/r", "side", &a);
+        p.label(10, "bana", "o/r", "scratch/x", &a);
+        p.label(11, "bana:weekly", "o/r", "side", &a);
+        poll(&d).await;
+        until("two labels to go", || p.read("labels").lines().count() == 3).await;
+        until("the refusals", || d.skipped().len() == 3).await;
+        let nightly = queued(2, "side", "nightly", "queue", Some("#8"));
+        assert_eq!(queue(&d), [push.clone(), nightly.clone()]);
+        until("the label forgotten", || {
+            d.0.lock().records[&2].request.label.is_none()
+        })
+        .await;
+        let mut whys: Vec<String> = d.skipped().into_iter().map(|s| s.why).collect();
+        whys.sort();
+        assert_eq!(
+            whys,
+            [
+                "label bana on #10: not in daemon.branches",
+                "label bana on #9: from a fork",
+                "label bana:weekly on #11: tier: one of quick, nightly",
+            ]
+        );
+        // Said once, and only what changed since is asked for after the first.
+        let listings = || p.read("gh-labels.log").matches("/issues?").count();
+        let n = listings();
+        poll(&d).await;
+        until("another listing", || listings() > n).await;
+        assert_eq!(d.skipped().len(), 3);
+        let log = p.read("gh-labels.log");
+        let lists: Vec<&str> = log.lines().filter(|l| l.contains("/issues?")).collect();
+        assert!(!lists[0].contains("since="), "{lists:?}");
+        assert!(lists.last().unwrap().contains("&since=20"), "{lists:?}");
+
+        // GitHub keeps the label on, and the daemon dies: its build is there
+        // after the restart, once, and the label goes then.
+        p.set("gh-labels-stay", true);
+        let b = p.commit("pass", "b");
+        p.push("other");
+        p.label(12, "bana:nightly", "o/r", "other", &b);
+        poll(&d).await;
+        until("the label's error", || {
+            d.summary().watcher.label_error.is_some()
+        })
+        .await;
+        let e = d.summary().watcher.label_error.unwrap();
+        assert!(e.contains("bana:nightly stays on #12"), "{e}");
+        let line = [
+            push,
+            nightly,
+            queued(3, "other", "quick", "push", None),
+            queued(4, "other", "nightly", "queue", Some("#12")),
+        ];
+        assert_eq!(queue(&d), line);
+        d.crash();
+        p.set("gh-labels-stay", false);
+        let d = start_with(s).await;
+        until("the label to go", || !p.read("labels").contains("12 ")).await;
+        until("the label forgotten", || {
+            d.0.lock().records[&4].request.label.is_none()
+        })
+        .await;
+        assert_eq!(queue(&d), line);
+        assert_eq!(d.summary().watcher.label_error, None);
+        d.set_paused(false);
+        let r = finished(&d, 4).await;
+        assert_eq!(
+            (r.build.state, r.request.sha.as_str()),
+            (BuildState::Success, b.as_str())
+        );
+        // Put on again, it builds again.
+        p.label(12, "bana:nightly", "o/r", "other", &b);
+        poll(&d).await;
+        assert_eq!(finished(&d, 5).await.request.asked.as_deref(), Some("#12"));
+        d.shutdown().await;
+
+        // No label at all: GitHub is not asked.
+        let n = p.read("gh-labels.log").lines().count();
+        let d = start(&p, "daemon.label = none\n").await;
+        poll(&d).await;
+        poll(&d).await;
+        assert_eq!(p.read("gh-labels.log").lines().count(), n);
         d.shutdown().await;
         p.remove();
     }

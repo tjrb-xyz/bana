@@ -2,7 +2,8 @@
 //! `~/.bana/<prefix>/daemon/settings` is there (`bana add` writes it, `bana
 //! remove` removes it): each is a [`Daemon`], with its own routes
 //! ([`crate::server::project_router`]), watcher and poster. One runner runs
-//! their builds, one at a time on the machine, each project in turn.
+//! their builds, one at a time on the machine, first in, first out whatever
+//! the project ([`Registry::queue`]).
 //!
 //! The files are the truth. A scan reads them at start, on `POST
 //! /ci/v1/projects` (bana add, remove, pause and resume send it) and every
@@ -14,14 +15,14 @@
 //! by an older bana's daemon) is kept as its error, shown by `bana list`, and
 //! the others run on.
 
-use crate::daemon::{Daemon, Machine, Settings, MACHINE_DIR};
+use crate::daemon::{Daemon, Machine, Settings, MACHINE_DIR, PAUSED};
 use crate::upgrade;
 use axum::Router;
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
 
@@ -49,14 +50,17 @@ pub struct Registry {
     /// Counts the changes: any project's summary, or the projects.
     changed: watch::Sender<u64>,
     entries: Mutex<BTreeMap<String, Entry>>,
-    /// The project whose build ran last: the next turn starts after it.
-    last: Mutex<Option<String>>,
     /// One scan at a time.
     scanning: tokio::sync::Mutex<()>,
     stop: watch::Sender<bool>,
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// A newer bana's tag, when one is out ([`upgrade`]).
     latest: Mutex<Option<String>>,
+    /// What bana does about it, for people ([`Registry::latest_note`]).
+    note: Mutex<Option<String>>,
+    /// The machine's one build slot: the runner has it from picking a build to
+    /// its end, and an upgrade while it runs.
+    slot: tokio::sync::Mutex<()>,
 }
 
 /// A prefix, as bana.conf takes it: `^[a-z0-9][a-z0-9-]*$`.
@@ -79,11 +83,12 @@ impl Registry {
             run: Arc::new(Notify::new()),
             changed: watch::Sender::new(0),
             entries: Mutex::new(BTreeMap::new()),
-            last: Mutex::new(None),
             scanning: tokio::sync::Mutex::new(()),
             stop: watch::Sender::new(false),
             tasks: Mutex::new(Vec::new()),
             latest: Mutex::new(None),
+            note: Mutex::new(None),
+            slot: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -114,6 +119,7 @@ impl Registry {
             home_set: s.home_set,
             recheck: s.recheck,
             path: s.path.clone(),
+            command: None,
         };
         let r = Self::new(&home, machine);
         for d in daemons {
@@ -324,30 +330,91 @@ impl Registry {
         }
     }
 
-    /// Runs the projects' builds one at a time, each project in turn from
-    /// the one after the last served: the first whose queue may start runs
-    /// its next build to its end, while the others' queues say they wait
-    /// for it.
+    /// The projects, the one whose next build comes first in the machine's
+    /// queue first ([`crate::watch::Request::place`]), those with none last.
+    fn in_line(&self) -> Vec<(String, Daemon)> {
+        let mut all = self.daemons();
+        all.sort_by_cached_key(|(_, d)| {
+            let place = d.next_place();
+            (place.is_none(), place)
+        });
+        all
+    }
+
+    /// The machine's one queue: the build that runs, then every project's
+    /// queued builds in the order they run, then those a pause holds. Each is
+    /// the project's own row ([`crate::actlog::QueuedView`]) with its
+    /// `prefix` and `state` (`running`, `queued` or `held`).
+    pub fn queue(&self) -> Vec<Value> {
+        let row = |prefix: &str, state: &str, view: Value| {
+            let mut v = view;
+            v["prefix"] = json!(prefix);
+            v["state"] = json!(state);
+            v
+        };
+        let mut rows = Vec::new();
+        let (mut lines, mut held) = (Vec::new(), Vec::new());
+        for (prefix, d) in self.daemons() {
+            let sum = d.published();
+            if let Some(b) = &sum.running {
+                let queued_at = d.request(b.id).map(|r| r.queued_at);
+                rows.push(row(
+                    &prefix,
+                    "running",
+                    json!({"id": b.id, "ref": b.git_ref, "sha": b.sha, "tier": b.tier,
+                        "trigger": b.trigger, "asked": b.asked, "job": b.job, "queued_at": queued_at,
+                        "waiting": null}),
+                ));
+            }
+            let mut line = VecDeque::new();
+            for (r, paused) in d.line() {
+                if paused {
+                    let view = json!(r.view(Some(PAUSED.into())));
+                    held.push((r.queued_at, row(&prefix, "held", view)));
+                } else {
+                    let why = sum.queue.iter().find(|q| q.id == r.id);
+                    let view = json!(r.view(why.and_then(|q| q.waiting.clone())));
+                    line.push_back((r.place(), row(&prefix, "queued", view)));
+                }
+            }
+            lines.push(line);
+        }
+        // Each project keeps its own order: the next is the first of the heads.
+        while let Some(line) = lines
+            .iter_mut()
+            .filter(|l| !l.is_empty())
+            .min_by_key(|l| l[0].0)
+        {
+            rows.extend(line.pop_front().map(|(_, v)| v));
+        }
+        held.sort_by_key(|(at, _)| *at);
+        rows.extend(held.into_iter().map(|(_, v)| v));
+        rows
+    }
+
+    /// Runs the projects' builds one at a time, first in, first out: the
+    /// first project in line whose queue may start runs its next build to
+    /// its end, while the others' queues say they wait for it.
     async fn runner(self: Arc<Self>) {
         let mut stop = self.stop.subscribe();
         loop {
             if *stop.borrow() {
                 return;
             }
-            let all = self.daemons();
-            let last = locked(&self.last).clone();
-            let at = last
-                .and_then(|l| all.iter().position(|(p, _)| *p > l))
-                .unwrap_or(0);
+            // Held by an upgrade, which may restart bana.
+            let slot = tokio::select! {
+                s = self.slot.lock() => s,
+                _ = stop.changed() => return,
+            };
+            let all = self.in_line();
             let mut ran = false;
-            for (prefix, d) in all[at..].iter().chain(&all[..at]) {
+            for (prefix, d) in &all {
                 if *stop.borrow() {
                     return;
                 }
                 let Some((id, cancel)) = d.next_build().await else {
                     continue;
                 };
-                *locked(&self.last) = Some(prefix.clone());
                 let why = format!("after {prefix} #{id}");
                 let build = d.run_build(id, cancel);
                 tokio::pin!(build);
@@ -365,6 +432,7 @@ impl Registry {
                 ran = true;
                 break;
             }
+            drop(slot);
             if !ran {
                 tokio::select! {
                     _ = self.run.notified() => {}
@@ -399,37 +467,108 @@ impl Registry {
         }
     }
 
-    /// Whether a newer bana is out: after [`upgrade::FIRST`], then once
-    /// [`upgrade::due`], looked at every [`upgrade::TICK`]. A failure is one
-    /// line in the log, and is asked again at the next tick.
+    /// What bana does about the newer bana, or where it is stuck: `it installs
+    /// itself once the build that runs ends`. None: the owner upgrades it.
+    pub fn latest_note(&self) -> Option<String> {
+        locked(&self.note).clone()
+    }
+
+    fn set_note(&self, note: Option<&str>) {
+        // In JSON the shell reads with sed: no quote and no backslash.
+        let note = note.map(|n| n.replace(['"', '\\'], "'"));
+        if *locked(&self.note) != note {
+            *locked(&self.note) = note;
+            self.changed.send_modify(|n| *n = n.wrapping_add(1));
+        }
+    }
+
+    /// Whether bana installs newer banas itself: a release's daemon, unless
+    /// the owner turned it off.
+    pub fn upgrades_itself(&self) -> bool {
+        let env = |k| std::env::var(k).ok();
+        let home = &self.machine.home;
+        self.machine.command.is_some()
+            && !upgrade::off(home, env("BANA_RELEASES").as_deref())
+            && !upgrade::by_hand(home, env("BANA_AUTO_UPGRADE").as_deref())
+    }
+
+    /// Asks whether a newer bana is out ([`upgrade::waits`]), and installs it.
+    /// A failure to ask is one line in the log, until it answers again.
     async fn upgrade_check(self: Arc<Self>) {
+        if let Some(a) = upgrade::upgraded(&self.machine.home, env!("CARGO_PKG_VERSION")) {
+            eprintln!("bana daemon: updated itself to {} (was {})", a.tag, a.from);
+        }
+        let every = std::env::var("BANA_UPGRADE_EVERY").ok();
+        let (mut wait, every) = upgrade::waits(every.as_deref());
+        let env = std::env::var("BANA_RELEASES").ok();
+        let Some(releases) = upgrade::releases(env.as_deref()) else {
+            return;
+        };
         let mut stop = self.stop.subscribe();
-        let mut wait = upgrade::FIRST;
-        let mut last = None;
+        let mut said = None;
+        let mut failed: Option<(String, Instant)> = None;
         loop {
             tokio::select! {
                 _ = tokio::time::sleep(wait) => {}
                 _ = stop.changed() => return,
             }
-            wait = upgrade::TICK;
-            if !upgrade::due(last, std::time::SystemTime::now()) {
-                continue;
-            }
-            let env = std::env::var("BANA_RELEASES").ok();
-            let Some(releases) = upgrade::releases(env.as_deref()) else {
-                return;
-            };
+            wait = every;
             if upgrade::off(&self.machine.home, env.as_deref()) {
+                self.set_note(None);
                 continue;
             }
             let found =
                 upgrade::check(&releases, &self.machine.path, env!("CARGO_PKG_VERSION")).await;
-            match &found {
-                Ok(_) => last = Some(std::time::SystemTime::now()),
-                Err(e) => eprintln!("bana daemon: is a newer bana out? {e}"),
+            let error = found.as_ref().err().cloned();
+            if let Some(e) = error.as_ref().filter(|_| said.is_none()) {
+                eprintln!("bana daemon: is a newer bana out? {e}");
             }
+            said = error;
             self.found_latest(&found);
+            let Some(tag) = self.latest() else {
+                self.set_note(None);
+                continue;
+            };
+            let waits = |(t, at): &(String, Instant)| *t == tag && at.elapsed() < upgrade::RETRY;
+            if !self.upgrades_itself() {
+                self.set_note(None);
+            } else if let Some(why) = upgrade::refused(&self.machine.home, &tag) {
+                self.set_note(Some(&why));
+            } else if !failed.as_ref().is_some_and(waits) {
+                tokio::select! {
+                    // Stopping: by the upgrade, or by the owner.
+                    _ = stop.changed() => return,
+                    why = self.upgrade(&tag) => if let Some(why) = why {
+                        eprintln!("bana daemon: {tag} did not install itself: {why}");
+                        self.set_note(Some(&format!("it did not install itself ({why}): bana tries again within the hour")));
+                        failed = Some((tag, Instant::now()));
+                    },
+                }
+            }
         }
+    }
+
+    /// Installs `tag` between two builds: takes the build slot (the queue
+    /// waits, on disk), then runs `bana upgrade`, which restarts this daemon.
+    /// Why, when it did not; None when the owner turned it off meanwhile.
+    async fn upgrade(&self, tag: &str) -> Option<String> {
+        let command = self.machine.command.as_deref()?;
+        self.set_note(Some("it installs itself once the build that runs ends"));
+        let _slot = self.slot.lock().await;
+        while self.daemons().iter().any(|(_, d)| d.publishing()) {
+            self.set_note(Some("it installs itself once a release is published"));
+            tokio::time::sleep(self.machine.recheck).await;
+        }
+        if !self.upgrades_itself() {
+            self.set_note(None);
+            return None;
+        }
+        self.set_note(Some("it installs itself now"));
+        for (_, d) in self.daemons() {
+            d.hold_for(&format!("bana installs {tag}"));
+        }
+        eprintln!("bana daemon: installing {tag}");
+        Some(upgrade::run(command, tag, &self.machine, env!("CARGO_PKG_VERSION")).await)
     }
 
     /// Stops every project (a running build ends, and runs again once at
@@ -599,8 +738,8 @@ echo "end $BANA_BUILD" >>"$ctl/order"
     }
 
     #[tokio::test(flavor = "multi_thread")]
-    async fn one_build_at_a_time_each_project_in_turn() {
-        let h = Home::new("turns", &["ta", "tb"]);
+    async fn one_build_at_a_time_first_in_first_out() {
+        let h = Home::new("line", &["ta", "tb"]);
         let r = h.start().await;
         let (pa, pb) = (&h.p[0], &h.p[1]);
         assert_eq!(r.prefixes(), [pa.prefix.clone(), pb.prefix.clone()]);
@@ -609,43 +748,166 @@ echo "end $BANA_BUILD" >>"$ctl/order"
         poll(&a).await;
         poll(&b).await;
 
-        // a's two pushes, then b's: a runs one, b waits for it.
+        // Queued times are in seconds: a push in each of four.
+        let later = || tokio::time::sleep(Duration::from_millis(1100));
         h.hold(true);
         pa.commit("pass", "a1");
         pa.push("main");
+        poll(&a).await;
+        until("a's first build", || a.running().is_some()).await;
+        later().await;
         pa.commit("pass", "a2");
         pa.push("side");
         poll(&a).await;
-        until("a's first build", || a.running().is_some()).await;
+        later().await;
         pb.commit("pass", "b1");
         pb.push("main");
         poll(&b).await;
-        let (id, _) = a.running().unwrap();
-        let after = format!("after {} #{id}", pa.prefix);
+        later().await;
+        pa.commit("pass", "a3");
+        pa.push("more");
+        poll(&a).await;
+        let after = format!("after {} #1", pa.prefix);
         until("b to wait for a", || {
             b.published().queue.first().and_then(|q| q.waiting.clone()) == Some(after.clone())
         })
         .await;
         let rows = r.rows();
-        assert_eq!(row(&rows, &pa.prefix)["running"]["id"], id, "{rows:?}");
+        assert_eq!(row(&rows, &pa.prefix)["running"]["id"], 1, "{rows:?}");
         assert_eq!(row(&rows, &pb.prefix)["queue"], 1, "{rows:?}");
+        let line = |r: &Registry| -> Vec<(String, u64, String)> {
+            let text = |v: &Value| v.as_str().unwrap().to_string();
+            r.queue()
+                .iter()
+                .map(|v| {
+                    (
+                        text(&v["prefix"]),
+                        v["id"].as_u64().unwrap(),
+                        text(&v["state"]),
+                    )
+                })
+                .collect()
+        };
+        let at = |p: &Project, id: u64, state: &str| (p.prefix.clone(), id, state.to_string());
+        assert_eq!(
+            line(&r),
+            [
+                at(pa, 1, "running"),
+                at(pa, 2, "queued"),
+                at(pb, 1, "queued"),
+                at(pa, 3, "queued")
+            ]
+        );
+        // Run now goes to the front, of every project's; a pause holds the
+        // pushes of the project it is on, and no other's.
+        let now = b.run_now("main", "nightly", None).unwrap();
+        a.set_paused(true);
+        assert_eq!(
+            line(&r),
+            [
+                at(pa, 1, "running"),
+                at(pb, now, "queued"),
+                at(pb, 1, "queued"),
+                at(pa, 2, "held"),
+                at(pa, 3, "held")
+            ]
+        );
+        a.set_paused(false);
         h.hold(false);
-        for (d, id) in [(&a, 1), (&a, 2), (&b, 1)] {
+        for (d, id) in [(&a, 1), (&a, 2), (&a, 3), (&b, 1), (&b, now)] {
             assert_eq!(finished(d, id).await.build.state, BuildState::Success);
         }
-        // Never two at once, and b before a's second.
+        // Never two at once, and in the order they came.
         let order = h.order();
-        let who: Vec<String> = order
+        let who: Vec<&str> = order
             .iter()
             .filter_map(|l| l.strip_prefix("start "))
-            .map(|b| b.rsplit_once('-').unwrap().0.to_string())
             .collect();
-        let turns = [pa.prefix.clone(), pb.prefix.clone(), pa.prefix.clone()];
-        assert_eq!(who, turns, "{order:?}");
+        let want = [(pa, 1), (pb, now), (pa, 2), (pb, 1), (pa, 3)]
+            .map(|(p, id)| format!("{}-{id}", p.prefix));
+        assert_eq!(who, want, "{order:?}");
         for pair in order.chunks(2) {
             let started = pair[0].strip_prefix("start ").unwrap();
             assert_eq!(pair[1], format!("end {started}"), "{order:?}");
         }
+        assert!(r.queue().is_empty());
+        r.shutdown().await;
+        h.remove();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_upgrade_runs_between_two_builds_and_the_queue_goes_on_after_one_that_failed() {
+        use std::os::unix::fs::PermissionsExt;
+        let h = Home::new("upgrade", &["ua"]);
+        // `bana upgrade`, as it fails: in the order file, while `holdup` exists.
+        let command = h.ctl.join("command");
+        let script = format!(
+            "#!/bin/bash\necho \"$1 $2\" >>'{c}/order'\nwhile [[ -e '{c}/holdup' ]]; do sleep 0.05; done\necho 'say \"no\"' >\"$BANA_UPGRADE_LOG\"\necho 'end upgrade' >>'{c}/order'\n",
+            c = h.ctl.display()
+        );
+        std::fs::write(&command, script).unwrap();
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let settings = h.home.join(MACHINE_DIR).join("settings");
+        let text = std::fs::read_to_string(&settings).unwrap();
+        std::fs::write(
+            &settings,
+            format!("{text}command = {}\n", command.display()),
+        )
+        .unwrap();
+        let r = h.start().await;
+        assert!(r.upgrades_itself());
+        let p = &h.p[0];
+        let d = r.daemon(&p.prefix).unwrap();
+        poll(&d).await;
+        h.hold(true);
+        for (branch, name) in [("main", "u1"), ("side", "u2")] {
+            p.commit("pass", name);
+            p.push(branch);
+            poll(&d).await;
+        }
+        until("the first build", || d.running().is_some()).await;
+
+        std::fs::write(h.ctl.join("holdup"), "").unwrap();
+        let up = tokio::spawn({
+            let r = r.clone();
+            async move { r.upgrade("v9.9.9").await }
+        });
+        until("the upgrade to wait", || r.latest_note().is_some()).await;
+        assert!(r.latest_note().unwrap().contains("once the build"));
+        h.hold(false);
+        assert_eq!(finished(&d, 1).await.build.state, BuildState::Success);
+        until("the upgrade", || {
+            r.latest_note().unwrap() == "it installs itself now"
+        })
+        .await;
+        // The next build waits for it, and says so.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(d.running().is_none());
+        let why = d.published().queue[0].waiting.clone();
+        assert_eq!(why.as_deref(), Some("bana installs v9.9.9"));
+        std::fs::remove_file(h.ctl.join("holdup")).unwrap();
+        assert_eq!(up.await.unwrap().as_deref(), Some("say \"no\""));
+        assert_eq!(finished(&d, 2).await.build.state, BuildState::Success);
+        let id = |n: u64| format!("{}-{n}", p.prefix);
+        assert_eq!(
+            h.order(),
+            [
+                format!("start {}", id(1)),
+                format!("end {}", id(1)),
+                "upgrade v9.9.9".into(),
+                "end upgrade".into(),
+                format!("start {}", id(2)),
+                format!("end {}", id(2)),
+            ]
+        );
+        r.set_note(Some("say \"no\" \\"));
+        assert_eq!(r.latest_note().as_deref(), Some("say 'no' '"), "for sed");
+        // Turned off meanwhile: nothing runs.
+        std::fs::write(h.home.join(upgrade::BY_HAND), "").unwrap();
+        assert!(!r.upgrades_itself());
+        assert_eq!(r.upgrade("v9.9.9").await, None);
+        assert_eq!(r.latest_note(), None);
+        assert_eq!(h.order().len(), 6);
         r.shutdown().await;
         h.remove();
     }

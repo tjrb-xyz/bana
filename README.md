@@ -35,7 +35,7 @@ bana ci                          # once by hand: the workflow works under act
 git push                         # builds on this Mac
 ```
 
-Install checks the machine and starts the one daemon; `bana upgrade` takes a newer bana, the daemon first. `bana add` checks the
+Install checks the machine and starts the one daemon; it updates itself when bana has a new release, between two builds (`bana upgrade --auto off` stops that). `bana add` checks the
 project and warns about what in the workflow would go wrong under the daemon
 ([below](#what-the-workflow-needs)), then adds it: the daemon builds it in its own clone,
 `~/.bana/<prefix>/src`, never in your checkout, and starts from the branches as they are: the next push builds.
@@ -45,6 +45,7 @@ Its settings (bana.conf's `daemon.*` keys) are read at `bana add`, so run it aga
 bana list                        # the projects added here: state, queue, last build, checkout, files
 bana pause [PROJECT]             # no automatic builds of its pushes; Run now, fixes and releases still work
 bana resume [PROJECT]            # the pushes that waited build
+bana queue                       # what runs and what waits, in order (add, pending, all, clear: below)
 bana remove [PROJECT] [--purge]  # its CI here goes; --purge also its clone, builds and state
 ```
 
@@ -72,11 +73,12 @@ builds*) and *Quit bana*, which stops local CI until the next login.
 
 **The page**, *Local CI*, has a project picker (with two or more projects), the queue, the running build with
 its jobs and live log, and the history. *Run now…* builds a branch at any tier, which is how a nightly runs, all
-of its jobs or one. *Pause automatic builds* holds the pushes (the running build finishes, and Run now still
-builds); *Cancel* stops one; *Re-run…* builds the same commit again; *Run JOB…* runs one job, at its ref's
-current head. Each asks first, saying what will run (and, for a split project, that it runs on the public repo's
-GitHub Actions). One job means that job and the jobs it needs (`bana ci -j`): it posts their statuses but not
-`bana`, moves no green, and leaves the commit's own build to come.
+of its jobs or one; *Add to queue* builds all of them after what waits. *Pause automatic builds* holds the
+pushes (the running build finishes, and Run now still builds); *Cancel* stops one; *Re-run…* builds the same
+commit again; *Run JOB…* runs one job, at its ref's current head. *Run now…*, *Re-run…* and *Run JOB…* ask
+first, saying what will run (and, for a split project, that it runs on the public repo's GitHub Actions). One
+job means that job and the jobs it needs (`bana ci -j`): it posts their statuses but not `bana`, moves no green,
+and leaves the commit's own build to come.
 
 **Which pushes run:** branches matching `daemon.branches` (all but `dependabot/*` and `renovate/*`), tags
 matching `daemon.tags` (none by default), and not a head commit with `[skip ci]` or another of GitHub's skip
@@ -92,9 +94,24 @@ in a terminal, where the project's hook can ask. They are kept a week, and the n
 while the branch is there, so the latest nightly of main can always be installed. A failed build's uploads stay
 as act left them, for a week; a problem with the files never changes a build's result.
 
-**One build at a time.** The daemon builds one project's build at a time, each project in turn; another
-project's queue says *after wid #12*. The daemon and `bana ci` share a lock: while the daemon builds, `bana ci`
-stops with *act is busy here*, and while your `bana ci` runs, the daemon's builds wait.
+**One queue, first in, first out.** The machine runs one build at a time, in the order they were queued,
+whatever their project; *Run now* and *Re-run* go to the front. The queue is files on disk, so what waits is
+there after a restart, in the same order. Pushes join it by themselves. To add the rest:
+
+```sh
+bana queue pending               # every branch a push would build and nobody built, such as those from before bana
+bana queue all                   # queue all of them, the oldest commit first
+bana queue add [BRANCH] [TIER]   # one branch's newest commit on GitHub (default: this checkout's)
+bana queue clear [PROJECT]       # take out what waits
+```
+
+On the page these are *Queue all pending…* and *Add to queue*. From GitHub, or from Claude in the cloud: put the
+label `bana` on an open pull request (`bana:nightly` for another tier). The daemon queues its branch at the next
+fetch and takes the label off. Claude Code in the checkout has the tools `ci_queue` and `queue_build`. More in
+[docs/DAEMON.md](docs/DAEMON.md#the-queue).
+
+The daemon and `bana ci` share a lock: while the daemon builds, `bana ci` stops with *act is busy here*, and
+while your `bana ci` runs, the daemon's builds wait.
 
 **Sleep.** Nothing keeps the Mac awake while idle. While act runs, `caffeinate` stops idle sleep; closing the lid
 still sleeps the Mac, and the build pauses until it wakes. After a wake the next fetch comes within 30 seconds
@@ -500,7 +517,8 @@ git -C tools/bana checkout <commit or tag>
 ```
 
 Or install it per machine: a release in `~/.local/share/bana`, `bana` on your PATH in `~/.local/bin`, and
-`bana upgrade` to update (it checks the release's install.sh against its SHA256SUMS, and moves the daemon first):
+`bana upgrade` to update (it checks the release's install.sh against its SHA256SUMS, and moves the daemon first).
+With the daemon (`bana daemon install`), it updates itself:
 
 ```sh
 curl -fsSL https://github.com/tjrb-xyz/bana/releases/latest/download/install.sh | sh
@@ -725,6 +743,7 @@ bana manager         # the page, at http://127.0.0.1:8470/#token=… (the daemon
 bana settings        # the settings in effect
 bana version         # this bana (a release's, or a checkout's commit), and the daemon's if other
 bana upgrade [vX.Y.Z] [--check] [--now] [--yes]   # the newest release, the daemon first (a downgrade asks)
+bana upgrade --auto [on|off]   # whether the daemon does that by itself (it does, between two builds)
 ```
 
 Run them from the project's checkout: that is where bana finds bana.conf. `bana daemon`, `bana list`, and
@@ -796,16 +815,24 @@ macOS (stock bash 3.2), plus shellcheck and the manager's tests. `.github/workfl
 the junction, the user PATH, Unblock-File, the hook under a Restricted policy), only when the installer changes.
 `BANA_E2E=1 tests/e2e-daemon.sh` runs the daemon with real act: a push uploads an archive per CPU, and the
 green build's installer installs one under a scratch home; then a second project is added while it runs, paused,
-resumed, and outlives the removal of the first.
+resumed, and outlives the removal of the first. `BANA_E2E=1 tests/self-upgrade.sh` packs releases of this checkout
+and has a release's daemon update itself under launchd or systemd, to one that works and one that does not start.
 
 ## Releasing bana
 
-1. `.github/release.sh bump X.Y.Z` sets the version in bin/bana and the manager; a pull request, merged.
-2. *Actions → release → Run workflow* with `X.Y.Z`: a dry run. It runs the tests, builds bana-manager for
-   linux-x64, linux-arm64, macos-arm64 and macos-x64, packs them, installs the release on Linux and a Mac, and
-   leaves the files as the artifact `bana-vX.Y.Z-dist`. It never publishes.
-3. `git tag vX.Y.Z && git push origin vX.Y.Z` (a commit on main) runs the same and publishes, through the
-   `release` environment (*Settings → Environments* can require a reviewer). A `-` makes a prerelease.
-4. A bad release: `gh release delete vX.Y.Z`, and people go back with `bana upgrade vPREV`.
+A merge into `main` is a release, and every bana that updates itself runs it minutes later. When what bana runs
+changed (`bin/`, `lib/`, the manager), `.github/workflows/release.yml` runs the tests on Linux and a Mac, builds
+bana-manager for linux-x64, linux-arm64, macos-arm64 and macos-x64, packs them, installs the release on both, and
+publishes it through the `release` environment (*Settings → Environments* can require a reviewer). If anything
+fails, nothing is published, and it tries again every six hours, or with the next merge.
+
+- The version is the newest release's with the last number one up (`.github/release.sh next` says it). For a bigger
+  step, `.github/release.sh bump X.Y.Z` in the pull request: that is the version then.
+- *Actions → release → Run workflow* is a dry run of a branch: the same, up to the files as the artifact
+  `bana-vX.Y.Z-dist`. It never publishes.
+- A prerelease: bump to `X.Y.Z-rc.1`, merge, then `git tag vX.Y.Z-rc.1 && git push origin vX.Y.Z-rc.1`. No bana
+  updates itself to one.
+- A bad release: revert the pull request, and the next release undoes it. A daemon that does not start with it is
+  back on the one before already; `bana upgrade vPREV` goes back by hand.
 
 License: GPL-3.0-only.

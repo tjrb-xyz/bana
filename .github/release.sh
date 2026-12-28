@@ -4,6 +4,10 @@
 #   .github/release.sh check [X.Y.Z]   bin/bana's BANA_VERSION, manager/Cargo.toml's version and
 #                                      bana-manager's in manager/Cargo.lock agree (and are X.Y.Z)
 #   .github/release.sh bump X.Y.Z      sets all three to X.Y.Z
+#   .github/release.sh next            the version a merge into main releases this commit as: its
+#                                      own when that is above every release, else the newest
+#                                      release's with the patch one up. Nothing when what bana
+#                                      runs is as in the newest release, or for a prerelease
 #   .github/release.sh pack MANAGER X.Y.Z PLAT OUT
 #                                      OUT/bana-vX.Y.Z-PLAT.tar.gz: bana-vX.Y.Z/ with bin/bana (the
 #                                      commit stamped: GITHUB_SHA, else HEAD), bin/bana-manager
@@ -15,8 +19,9 @@
 #                                      with lib/install-hook.sh) and SHA256SUMS, then notes.md (the
 #                                      release's text; not uploaded)
 #
-# A release is tag vX.Y.Z of a commit whose version is X.Y.Z; a '-' (v1.2.0-rc.1) makes a
-# prerelease. README.md's "Releasing bana" has the steps.
+# A merge into main is released as next says, and the workflow bumps its own checkout to that. A
+# tag pushed by hand, vX.Y.Z of a commit whose version is X.Y.Z, is released too; a '-'
+# (v1.2.0-rc.1) makes a prerelease. README.md's "Releasing bana" has the steps.
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -70,6 +75,25 @@ bump() { # VERSION
   rewrite manager/Cargo.toml '/^\[/ { p = ($0 == "[package]") } p && !d && /^version *=/ { $0 = "version = \"" v "\""; d = 1 } { print }' "$1"
   rewrite manager/Cargo.lock 'n { $0 = "version = \"" v "\""; n = 0 } $0 == "name = \"bana-manager\"" { n = 1 } { print }' "$1"
   check "$1"
+}
+
+# What bana runs: a change to anything else (docs, tests) is no release.
+shipped="bin lib manager/src manager/Cargo.toml manager/Cargo.lock"
+next() {
+  local v top
+  v=$(check) && v=${v#bana }
+  [[ $v != *-* ]] || { echo "$v is a prerelease: push its tag by hand" >&2; return 0; }
+  top=$(git -C "$root" tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1) || top=''
+  if [[ -z $top ]]; then echo "$v"; return 0; fi
+  # shellcheck disable=SC2086 # the paths, split on purpose
+  if git -C "$root" diff --quiet "$top" HEAD -- $shipped; then
+    echo "What bana runs is as in $top: nothing to release" >&2
+  elif [[ $v != "${top#v}" && $(printf '%s\n' "$v" "${top#v}" | sort -V | tail -1) == "$v" ]]; then
+    echo "$v"
+  else
+    top=${top#v}
+    echo "${top%.*}.$((10#${top##*.} + 1))"
+  fi
 }
 
 stage=''
@@ -141,6 +165,7 @@ dist() { # DIR VERSION
 case ${1:-} in
 check) check "${2:-}" ;;
 bump) bump "${2:-}" ;;
+next) next ;;
 pack) shift && pack "$@" ;;
 dist) shift && dist "$@" ;;
 *) usage ;;

@@ -94,7 +94,8 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
     <span class="muted" id="updated"></span>
   </header>
   <p class="error" id="fatal" hidden></p>
-  <p id="upgrade" hidden>bana <a id="upgrade-link" href="#" target="_blank" rel="noopener"></a> is out (this daemon runs <span id="upgrade-runs"></span>): run <code>bana upgrade</code></p>
+  <p id="upgrade" hidden>bana <a id="upgrade-link" href="#" target="_blank" rel="noopener"></a> is out (this daemon runs <span id="upgrade-runs"></span>): <span id="upgrade-note"></span><span id="upgrade-hand">run <code>bana upgrade</code></span></p>
+  <p id="upgraded" hidden></p>
 
   <section id="ci" hidden>
     <h2>Local CI</h2>
@@ -134,16 +135,19 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
     <div class="row">
       <button id="pause" type="button" title="Pushes wait; Run now, fixes and releases still run">Pause automatic builds</button>
       <button id="poll" type="button">Check now</button>
+      <button id="pending" type="button" title="Every branch a push would build and nobody built, in every project, the oldest first">Queue all pending…</button>
       <button id="clear" class="danger" type="button">Clear queue</button>
     </div>
     <form id="run-now">
       <label>Run <select id="run-ref"></select></label>
       <label id="run-tier-label">at <select id="run-tier"></select></label>
       <label id="run-job-label" hidden title="Only this job, and the jobs it needs (from the build shown)">jobs <select id="run-job"></select></label>
-      <button class="primary" type="submit">Run now…</button>
+      <button class="primary" type="submit" title="At the front of the queue">Run now…</button>
+      <button id="run-queue" type="button" title="At the back of the queue, all jobs">Add to queue</button>
     </form>
 
-    <h3>Queue</h3>
+    <h3>Queue <span class="muted">· first in, first out</span></h3>
+    <p class="muted" id="queue-said" hidden></p>
     <p class="muted" id="queue-empty">Nothing waiting.</p>
     <div class="wrap"><table id="queue"></table></div>
 
@@ -287,20 +291,27 @@ const noToken = () => daemon
 const $ = (id) => document.getElementById(id);
 const chip = (l) => `<span class="chip${/^usb-/.test(l) ? " hw" : ""}">${esc(l)}</span>`;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
-// A newer bana (the health's or a summary's "latest"): one line under the header.
+// A newer bana (the health's or a summary's "latest"), and what bana does about it; else, for a
+// day, that it updated itself: one line under the header.
 let runs = "";
 function showLatest(o) {
   $("upgrade").hidden = !o.latest;
+  const u = o.upgraded, fresh = !o.latest && u && Date.now() / 1000 - u.at < 86400;
+  const old = u && runs && u.to !== "v" + runs; // this page is from before
+  show("upgraded", fresh || old ? `bana updated itself to ${u.to} (was ${u.from})${old ? ": reload this page" : ""}` : "");
   if (!o.latest) return;
   $("upgrade-link").textContent = o.latest;
   $("upgrade-link").href = o.latest_url;
   $("upgrade-runs").textContent = runs;
+  $("upgrade-note").textContent = o.latest_note || "";
+  $("upgrade-hand").hidden = !!o.latest_note;
 }
 function show(id, text) { const el = $(id); el.hidden = !text; el.textContent = text || ""; }
 
+const projectBase = (p) => "/ci/v1/p/" + encodeURIComponent(p);
 const apiBase = () => daemon ? "/ci/v1/p/" + encodeURIComponent(project) : "/ci/v1";
-async function api(method, path, body) {
-  const r = await fetch(apiBase() + path, {
+async function api(method, path, body, base = apiBase()) {
+  const r = await fetch(base + path, {
     method, headers: { authorization: "Bearer " + token, ...(body ? { "content-type": "application/json" } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
@@ -447,19 +458,31 @@ function watcherLine(l) {
   if (w.paused) parts.push("automatic builds paused");
   parts.push(w.docker ? "Docker up" : "Docker down");
   if (w.lock_holder) parts.push("act is busy here: " + w.lock_holder);
+  if (w.label_error) parts.push("labels: " + w.label_error);
   parts.push(w.unposted
     ? `${w.unposted} status${w.unposted === 1 ? "" : "es"} waiting` + (w.post_error ? ` (${w.post_error})` : "")
     : "GitHub: up to date");
   return parts.join(" · ");
 }
 
-function queueRows(l) {
-  if (!l.queue.length) return "";
-  return "<tr><th>Ref</th><th>Commit</th><th>Tier</th><th>Why</th><th>Queued</th><th>Waiting for</th><th></th></tr>" + l.queue.map((q) => {
-    const id = Number(q.id);
-    return `<tr><td><a href="${esc(at("build=" + id))}">${esc(q.ref)}</a></td><td class="mono">${esc(shortSha(q.sha))}</td><td>${esc(q.tier)}</td>
-      <td>${esc(q.trigger + (q.job ? " · job " + q.job : ""))}</td><td>${esc(ago(l.now, q.queued_at))}</td><td>${waitingFor(q, l)}</td>
-      <td><button data-remove="${id}">Remove</button></td></tr>`;
+// What waits: with several projects, the machine's one queue, in the order it runs.
+async function readQueue(l) {
+  if (rows.length < 2) return l.queue.map((q) => ({ ...q, prefix: project }));
+  return (await api("GET", "/queue", undefined, "/ci/v1")).filter((q) => q.state !== "running");
+}
+// Why a build was queued: `asked` is Claude, or the pull request whose label asked (#12); and
+// the job, when it is only one.
+const why = (b) => (b.asked ? (b.asked[0] === "#" ? "label on " : "added by ") + b.asked : b.trigger === "queue" ? "added" : b.trigger)
+  + (b.job ? ` · job ${b.job}` : "");
+
+function queueRows(l, queue) {
+  if (!queue.length) return "";
+  const many = rows.length > 1;
+  return `<tr>${many ? "<th>Project</th>" : ""}<th>Ref</th><th>Commit</th><th>Tier</th><th>Why</th><th>Queued</th><th>Waiting for</th><th></th></tr>` + queue.map((q) => {
+    const id = Number(q.id), p = encodeURIComponent(q.prefix);
+    return `<tr>${many ? `<td>${esc(q.prefix)}</td>` : ""}<td><a href="#p=${esc(p)}&amp;build=${id}">${esc(q.ref)}</a></td><td class="mono">${esc(shortSha(q.sha))}</td><td>${esc(q.tier)}</td>
+      <td>${esc(why(q))}</td><td>${esc(ago(l.now, q.queued_at))}</td><td>${waitingFor(q, l)}</td>
+      <td><button data-remove="${id}" data-of="${esc(q.prefix)}">Remove</button></td></tr>`;
   }).join("");
 }
 
@@ -477,10 +500,10 @@ function historyRows(l) {
     const id = Number(b.id);
     const st = b.unposted ? `${Number(b.posted)} posted, ${Number(b.unposted)} waiting` : b.posted ? `${Number(b.posted)} posted` : "";
     const when = b.ended_at ? ago(l.now, b.ended_at) : b.state;
-    const why = (b.fix ? `fix ${b.fix} · round ${Number(b.round)}` + (b.job ? ` · ${b.job}` : "") : b.trigger + (b.job ? ` · job ${b.job}` : ""))
+    const reason = (b.fix ? `fix ${b.fix} · round ${Number(b.round)}` + (b.job ? ` · ${b.job}` : "") : why(b))
       + (b.attempt > 1 ? ` (attempt ${Number(b.attempt)})` : "");
     return `<tr class="${id === sel ? "sel" : ""}"><td><span class="dot ${esc(b.state)}"></span><a href="${esc(at("build=" + id))}">#${id}</a> <span class="muted">${esc(when)}</span></td>
-      <td>${esc(b.ref)}</td><td class="mono">${esc(shortSha(b.sha))}</td><td>${esc(b.tier)}</td><td>${esc(why)}</td>
+      <td>${esc(b.ref)}</td><td class="mono">${esc(shortSha(b.sha))}</td><td>${esc(b.tier)}</td><td>${esc(reason)}</td>
       <td>${b.started_at ? esc(dur(b.elapsed)) : ""}</td><td>${esc(st)}</td>
       <td title="${esc(b.description)}">${esc(b.state)}${b.reason ? ": " + esc(b.reason) : ""}${b.tests ? ` <a class="chip" href="${esc(at(`build=${id}&report=1`))}">${esc(b.tests)}</a>` : ""}${filesChip(b)}${releaseChip(id)}${remoteChip(b)}</td></tr>`;
   }).join("");
@@ -570,7 +593,7 @@ async function renderBuild() {
   if (repo && /^[0-9a-f]{7,64}$/.test(v.sha)) add(link(`https://github.com/${repo}/commit/${v.sha}`, shortSha(v.sha)));
   if (githubUrl(d.compare)) add(link(d.compare, "compare"));
   add(`tier ${v.tier || "none"}`);
-  add(v.trigger + (v.job ? `, job ${v.job} only` : "") + (v.attempt > 1 ? `, attempt ${v.attempt}` : ""));
+  add(why(v) + (v.attempt > 1 ? `, attempt ${v.attempt}` : ""));
   if (v.started_at) add((running ? "running for " : "took ") + dur(v.elapsed));
   if (v.remote) {
     const label = v.remote.run ? `remote run ${Number(v.remote.run)} in public repo ${v.remote.repo}` : `remote run in public repo ${v.remote.repo}`;
@@ -1159,8 +1182,9 @@ async function refreshLocal() {
     fillSelect($("run-ref"), l.refs, shortRef);
     fillSelect($("run-tier"), l.tiers, (t) => t);
     $("run-tier-label").hidden = !l.tiers.length;
-    $("queue").innerHTML = queueRows(l);
-    $("queue-empty").hidden = l.queue.length > 0;
+    const queue = await readQueue(l);
+    $("queue").innerHTML = queueRows(l, queue);
+    $("queue-empty").hidden = queue.length > 0;
     try { releases = (await api("GET", "/releases")).releases || []; } catch (e) { releases = []; }
     await renderRelease();
     await renderBuild();
@@ -1180,9 +1204,9 @@ async function refreshLocal() {
   }
 }
 
-async function actLocal(method, path, body) {
+async function actLocal(method, path, body, base) {
   let r = null;
-  try { r = await api(method, path, body); show("fatal", ""); } catch (e) { show("fatal", e.message); }
+  try { r = await api(method, path, body, base); show("fatal", ""); } catch (e) { show("fatal", e.message); }
   lastSig = "";
   refreshLocal();
   return r;
@@ -1190,7 +1214,7 @@ async function actLocal(method, path, body) {
 
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button[data-remove]");
-  if (b) actLocal("POST", `/builds/${Number(b.dataset.remove)}/cancel`);
+  if (b) actLocal("POST", `/builds/${Number(b.dataset.remove)}/cancel`, undefined, projectBase(b.dataset.of));
 });
 $("build-cancel").addEventListener("click", () => { if (shown) actLocal("POST", `/builds/${shown.id}/cancel`); });
 // Run now…, Run JOB… and Re-run… ask first, saying what will run: which jobs,
@@ -1236,7 +1260,41 @@ $("report-download").addEventListener("click", () => {
 $("pause").addEventListener("click", () => { if (local) actLocal("POST", "/daemon", { paused: !local.watcher.paused }); });
 $("poll").addEventListener("click", () => actLocal("POST", "/daemon/poll"));
 $("clear").addEventListener("click", () => {
-  if (local && local.queue.length && confirm(`Drop the ${local.queue.length} queued build(s)?`)) actLocal("POST", "/queue/clear");
+  const n = local ? local.queue.length : 0;
+  if (!n) show("queue-said", `No build of ${project} waits.`);
+  else if (confirm(`Drop ${project}'s ${n} queued build${n === 1 ? "" : "s"}?`)) actLocal("POST", "/queue/clear");
+});
+// Every project's branches that nobody built: asked first, with their list.
+$("pending").addEventListener("click", async () => {
+  const found = [], wrong = [];
+  const each = async (method, prefix) => {
+    try { return await api(method, "/pending", undefined, projectBase(prefix)); } catch (e) { wrong.push(`${prefix}: ${e.message}`); return []; }
+  };
+  $("pending").disabled = true;
+  try {
+    for (const x of rows.filter((x) => !x.error)) for (const b of await each("GET", x.prefix)) found.push({ ...b, prefix: x.prefix });
+    if (!found.length) {
+      if (!wrong.length) show("queue-said", "Nothing is pending: every branch bana builds was built, or waits.");
+      return;
+    }
+    const lines = found.slice(0, 20).map((b) => `${b.prefix}: ${shortRef(b.ref)} ${shortSha(b.sha)}${b.tier ? ` (${b.tier})` : ""}`);
+    if (found.length > lines.length) lines.push(`and ${found.length - lines.length} more`);
+    if (!confirm(`Queue ${found.length} build${found.length === 1 ? "" : "s"} nobody ran, one after the other?\n\n${lines.join("\n")}`)) return;
+    let n = 0;
+    for (const p of new Set(found.map((b) => b.prefix))) n += (await each("POST", p)).length;
+    show("queue-said", `Queued ${n} build${n === 1 ? "" : "s"}.`);
+  } finally {
+    $("pending").disabled = false;
+    lastSig = "";
+    await refreshLocal();
+    if (wrong.length) show("fatal", wrong.join(" · "));
+  }
+});
+$("run-queue").addEventListener("click", async () => {
+  const body = { ref: $("run-ref").value };
+  if (!$("run-tier-label").hidden) body.tier = $("run-tier").value;
+  const r = await actLocal("POST", "/queue", body);
+  if (r && r.build) show("queue-said", `${shortRef(r.ref)} ${shortSha(r.sha)} ${r.already ? "waits or runs already" : "is queued"}: #${Number(r.build)}`);
 });
 // The ref's current head, as Run now… and Run JOB… name it: they run that, not
 // the commit of the build shown.

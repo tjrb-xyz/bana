@@ -14,6 +14,9 @@
 #   bana list                the projects added here, and what each does
 #   bana remove [PROJECT] [--purge]   the project's CI here goes (--purge: its builds too)
 #   bana pause|resume [PROJECT]   hold the builds of its pushes, or build them again
+#   bana queue [add [BRANCH] [TIER] | pending | all | clear]   what runs and waits, first in, first
+#                            out across the projects; add a branch, list the branches nobody built,
+#                            or queue them all (bana queue help)
 #   bana split [on | off | plan | check | ci github|local | logs private|public ...]   the project's
 #                            builds and releases on a public repository's GitHub Actions, its code
 #                            private (bana split help; docs/SPLIT.md)
@@ -62,6 +65,7 @@
 #   bana version             this bana (a release's, or a checkout's commit), and the daemon's if other
 #   bana upgrade [vX.Y.Z] [--check] [--now] [--yes]   the newest release (or this one), the daemon
 #                            first; a downgrade asks (bana upgrade help)
+#   bana upgrade --auto [on|off]   whether the daemon does that by itself (it does, between two builds)
 #
 # Settings come from bana.conf (or .github/bana.conf) in your repository, or in the
 # checkout BANA_PROJECT_ROOT names; any key can be overridden by BANA_<KEY> in the
@@ -273,6 +277,7 @@ daemon_conf() { # KEY
   daemon.timeout) conf "$1" 120 ;;
   daemon.supersede) conf "$1" queued ;;
   daemon.token) conf "$1" gh ;;
+  daemon.label) conf "$1" bana ;;
   *) conf "$1" ;;
   esac
 }
@@ -300,7 +305,7 @@ settings() {
   for k in repo prefix labels vm vm_x64 linux_user packages.linux path hook.mac hook.linux \
     runner_version workflow tiers tier_input act.image act.network act.args act.docker_config ci.log keep keep_max_gb \
     daemon.branches daemon.tags daemon.tier daemon.tag_tier daemon.poll daemon.timeout \
-    daemon.supersede daemon.token fix.rounds fix.token fix.allow fix.turns fix.budget_usd \
+    daemon.supersede daemon.token daemon.label fix.rounds fix.token fix.allow fix.turns fix.budget_usd \
     install.name install.bins install.hook install.hook_ps1 install.prefix install.bin install.config \
     release.files release.platforms release.repo split.repo split.ci split.logs tart_name; do
     case $k in
@@ -1022,6 +1027,13 @@ list | remove | pause | resume)
   remove) daemon_remove "$@" ;;
   *) daemon_pause "$cmd" "$@" ;;
   esac
+  ;;
+queue)
+  # shellcheck source=SCRIPTDIR/../lib/daemon.sh
+  source "$bana_root/lib/daemon.sh"
+  # shellcheck source=SCRIPTDIR/../lib/queue.sh
+  source "$bana_root/lib/queue.sh"
+  queue_main "$@"
   ;;
 report) report "$@" ;;
 installer | install)

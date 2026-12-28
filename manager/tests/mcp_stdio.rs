@@ -201,7 +201,9 @@ fn a_session_as_claude_code_opens_it() {
             "release_context",
             "pull_requests",
             "github_notes",
-            "save_release_notes"
+            "save_release_notes",
+            "ci_queue",
+            "queue_build"
         ]
     );
     assert_eq!(by_id(&replies, 3)["result"], by_id(&replies, 2)["result"]);
@@ -211,8 +213,9 @@ fn a_session_as_claude_code_opens_it() {
         assert!(!t["description"].as_str().unwrap().is_empty());
         let a = &t["annotations"];
         let name = t["name"].as_str().unwrap();
-        // Only the tools that read GitHub reach outside this machine.
-        let github = ["pull_requests", "github_notes"].contains(&name);
+        // Only these reach outside this machine: two read GitHub, and a queued
+        // build posts its statuses there.
+        let github = ["pull_requests", "github_notes", "queue_build"].contains(&name);
         assert_eq!(
             (&a["destructiveHint"], &a["openWorldHint"]),
             (&json!(false), &json!(github)),
@@ -226,6 +229,7 @@ fn a_session_as_claude_code_opens_it() {
             "release_context",
             "pull_requests",
             "github_notes",
+            "ci_queue",
         ]
         .contains(&name);
         assert_eq!(a["readOnlyHint"], reader, "{t}");

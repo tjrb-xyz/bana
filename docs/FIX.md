@@ -74,8 +74,8 @@ new worktree and, if the server is missing there or does not connect, passes it 
 | `commit_fix` | yes | commits the green round's tree on the fix's branch |
 
 A tool called with arguments that do not fit says why as its result, so Claude can call it again. The same server has
-the release tools, for a release's notes ([DAEMON.md](DAEMON.md#notes-with-claude)); a fix's settings do not
-allow them.
+the release tools, for a release's notes ([DAEMON.md](DAEMON.md#notes-with-claude)), and the queue's
+([DAEMON.md](DAEMON.md#the-queue)); a fix's settings do not allow them.
 
 Claude Code runs as you, with your own settings and permission mode, plus what the settings file adds: those
 five tools allowed, rules that deny `git push` (`git -C … push`, `git -c …` and `git config … alias` too) and

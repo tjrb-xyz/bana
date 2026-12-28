@@ -29,7 +29,8 @@ whether gh can publish releases. Then it takes the release's `bana-manager` (or 
 writes the machine's settings there, and starts the daemon: the LaunchAgent `xyz.tjrb.bana` on a Mac, the user
 unit `bana.service` on Linux. It lists the projects it serves (none, the first time).
 
-`bana upgrade` takes a newer bana: the new release's install.sh runs install from the new files before it
+bana updates itself between two builds, minutes after a release is out ([Upgrades](#upgrades)). `bana upgrade`
+does it by hand: the new release's install.sh runs install from the new files before it
 switches bana over. Run install again for another port. If a build is running, install waits for it to end;
 with `--now` it restarts at once and the build runs again. The push hooks read the port when they run, so a new
 port needs nothing else. If the new daemon does not come up, the one before runs again ([Upgrades](#upgrades)).
@@ -66,15 +67,15 @@ add -s local bana -- ~/.bana/daemon.d/bana-manager mcp --dir ~/.bana/<prefix>`. 
 in a fix ([FIX.md](FIX.md)). `--no-claude` leaves it out; `bana remove` removes it.
 
 The first start of a project only records its branches and tags as they are. Nothing is built until the next
-push, or until you use *Run now*.
+push, or until you use *Run now* or queue them: `bana queue all` ([The queue](#the-queue)).
 
 **`bana list`** has a line a project: PROJECT, REPO, STATE (`active`, `paused`, or `error: …` for a project the
 daemon cannot start, such as one with no clone), QUEUE, LAST (the last build and how it ended), CHECKOUT and
 FILES, where its clone, builds, fixes and releases are (`~/.bana/<prefix>`). While the daemon is down it reads
 the files instead, and STATE is `down` (or `down, paused`).
 
-**`bana pause`** holds the project's automatic builds: its pushes, and the retries of builds a restart cut
-short. The daemon still fetches, and the pushes queue (a newer push still replaces a queued one of its branch);
+**`bana pause`** holds the project's automatic builds: its pushes, the builds added to the queue, and the
+retries of builds a restart cut short. The daemon still fetches, and the pushes queue (a newer push still replaces a queued one of its branch);
 *Run now*, *Re-run*, a fix's rounds and *Publish* still work. A tag's build is a push, so it waits too. A
 running build finishes. **`bana resume`** builds what waited. Both work while the daemon is down: the pause is
 the file `~/.bana/<prefix>/daemon/paused`, which the daemon reads when it starts, and *Pause automatic builds*
@@ -146,11 +147,12 @@ that project:
 - a line with the repository, when it last fetched, and whatever is holding builds back (`after wid #12`: another
   project's build runs first);
 - the release bana asks about, or `#p=<prefix>&release=<tag>` ([Releases](#releases));
-- *Pause automatic builds* ([Projects](#projects)), *Check now* (fetch at once) and *Clear queue* (drops a
-  backlog after a long time away);
+- *Pause automatic builds* ([Projects](#projects)), *Check now* (fetch at once), *Queue all pending…* (what
+  nobody built, in every project: it lists them and asks first) and *Clear queue* (drops this project's backlog
+  after a long time away);
 - *Run now…*: a branch or tag's head at a tier, all jobs or one (one job: below), at the front of the
-  queue, once you say yes. That is how a nightly runs;
-- the queue, each build with *Remove* (a one-job build says `· job JOB`);
+  queue, once you say yes. That is how a nightly runs. *Add to queue* puts all its jobs at the back;
+- the queue, every project's in the order it runs, each build with *Remove* (a one-job build says `· job JOB`);
 - the build: its jobs, the live log of the one you pick (a failed step opens by itself), *Run JOB…* for the job
   picked (at its ref's current head), *Cancel* and *Re-run…* (the same commit, tier and job again, even if it was
   built), and on a failed build *Fix with Claude* ([FIX.md](FIX.md)), then the fix's card: its rounds, *Keep*,
@@ -207,12 +209,53 @@ The workflow's plan job sees the push's `before` as the branch's last green comm
 failed, were replaced or were cancelled stay in its diff. A branch with no green build yet compares with the
 default branch.
 
+## The queue
+
+The machine has one queue for all its projects, first in, first out: a build runs after every build queued before
+it, whatever its project. Three kinds go to the front instead, each first in, first out too: a fix's rounds
+first, then *Run now*, *Re-run* and the retry of a build a restart cut short. None cancels the running build.
+`bana queue` shows it:
+
+```
+PROJECT  BUILD  REF        COMMIT   TIER     WHY          QUEUED  STATE
+wid      #12    main       1a2b3c4  quick    push         5 min   running
+two      #3     feature/a  2b3c4d5  nightly  label on #7  2 min   after wid #12
+wid      #13    side       3c4d5e6  quick    added        40 s    waits
+```
+
+It is files on disk (each build's `build.json`, and their order in `state.json`), written before a push counts as
+seen or a label is taken off. A crash or a reboot loses nothing: what waited waits again, in the same order.
+
+**What is pending.** `bana queue pending` lists, for every project (or the one named), each branch whose newest
+commit [a push would build](#which-pushes-run) and that nobody built: not one merged into the default branch, nor
+one whose build (all its jobs) waits, runs, passed or failed. Everything pushed before `bana add`, and builds that were cancelled
+or cleared, are there. **`bana queue all`**, or *Queue all pending…* on the page, queues them as if they were
+pushed now, project by project, the oldest commit first. Tags are never pending: a tag's build is its release.
+
+**Adding one branch.** `bana queue add [BRANCH] [TIER] [-p PROJECT]`, or *Add to queue* on the page, queues the
+branch's newest commit on GitHub, even one that was built. The daemon fetches first, so a push made just before is
+in it. A branch whose commit waits or runs at that tier already is not queued twice. A pause holds these builds
+like pushes; a newer push does not replace them.
+
+**From GitHub: a label.** Put the label `bana` on an open pull request, on GitHub or with
+`gh pr edit 12 --add-label bana` (Claude in the cloud can do that too). At its next fetch the daemon queues the pull
+request's branch at `daemon.tier`, and takes the label off: that is how the pull request shows bana has it, and the
+statuses follow when it runs. `bana:nightly` asks for that tier. Create the labels once in the repository
+(`gh label create bana`). `daemon.label` names another word, or `none` to leave labels alone.
+
+A label is refused, and stays, for a pull request from a fork, a branch `daemon.branches` leaves out, or a tier the
+project has not; *Pushes not built* on the page says why. So a label never builds what a push could not. If GitHub
+does not take the label off, `bana daemon status` says so, the daemon tries again at each fetch, and the build is
+not queued twice.
+
+**From Claude Code on this machine.** In the checkout, bana's MCP server has two tools: `ci_queue` (what runs, what
+waits, what is pending) and `queue_build` (a branch, or everything pending). They follow the label's rules: only
+branches `daemon.branches` takes, never a tag. A push needs neither, since it queues itself.
+
 ## One build at a time
 
 The daemon runs one build at a time on the machine, whatever its project, and act runs a build's jobs in
-parallel as it does under `bana ci`. The projects take turns: after a build of one, the next project with a
-queue goes first, so a long queue in one project delays another by one build at most. Meanwhile another
-project's queue says `after wid #12`. The lock `~/.bana/act.lock` is shared with `bana ci`: while the daemon
+parallel as it does under `bana ci`. While one project builds, another's queue says `after wid #12`. The lock `~/.bana/act.lock` is shared with `bana ci`: while the daemon
 builds, `bana ci` says `act is busy here` and stops; while your `bana ci` runs, the queue waits (`🧱 busy`).
 Builds also wait while Docker does not answer (OrbStack not started yet after login), and a paused project's
 pushes wait.
@@ -464,11 +507,28 @@ runs the steps above from the new files first: if the new daemon does not come u
 stays as it was. With `--now`, the daemon restarts at once. `bana upgrade vX.Y.Z` takes that release; an older
 one is a downgrade, which asks (`--yes`). The installer keeps the release before, so going back is quick.
 
-**The release check.** Two minutes after it starts, then once a day (by the clock, so a Mac's sleep counts; a
-failure asks again an hour later), the daemon asks `https://github.com/tjrb-xyz/bana/releases/latest` where it
-redirects (curl, with the settings' `path`); no API, no token. When that release is newer than the daemon's bana, the health says `"latest"`, and the page, the menu
-bar (*bana vX.Y.Z is out…*), `bana list`, `bana daemon status` and the fix tools' status say so. Nothing is
-installed by itself. To turn it off: `touch ~/.bana/.no-upgrade-check`.
+**bana updates itself.** The daemon of a release (`bana daemon install` from one, not from a git checkout) asks
+`https://github.com/tjrb-xyz/bana/releases/latest` where it redirects, a minute after it starts and then every
+five (curl, with the settings' `path`); no API, no token. When that release is newer than it is:
+
+1. The build that runs ends (and a release being published). The queue waits on disk, and says so.
+2. The daemon starts `bana upgrade vX.Y.Z`, the same as by hand, outside itself, as that restarts it: in a session
+   of its own, and under systemd in a unit of its own.
+3. The new daemon goes on with the queue. The page says for a day that bana updated itself, and `bana daemon
+   status` from which version.
+
+If the new daemon does not come up, the steps above put the one before back, and it does not try that release
+again: it waits for the next one. Any other failure (no network, say) is tried again within the hour. The page,
+`bana list` and `bana daemon status` say what it does about a newer release, or why it could not install it;
+`~/.bana/upgrade.log` is what the last try printed. After `bana upgrade vOLDER` the daemon leaves the release you
+went back from alone, and takes the next.
+
+`bana upgrade --auto off` stops it (the page, the menu bar and `bana list` still say that a newer bana is out),
+`--auto on` starts it again, and `--auto` says which. `touch ~/.bana/.no-upgrade-check` stops the asking too.
+
+So what is merged into bana's `main` runs on this machine, as you, some minutes later: its releases are made from
+there, once its tests pass (*Releasing bana* in the [README](../README.md#releasing-bana)). `SHA256SUMS` guards
+the download, not what was merged.
 
 ## What the workflow needs
 
@@ -516,6 +576,7 @@ In bana.conf, read at `bana add` (`bana settings` shows them):
 | `daemon.poll` | `30` | seconds between fetches (at least 10) |
 | `daemon.timeout` | `120` | minutes of awake time a build may take (`90s`: seconds) |
 | `daemon.supersede` | `queued` | `queued`: a newer push replaces only a queued build of its branch; `running`: it also cancels the running one |
+| `daemon.label` | `bana` | the label that queues an open pull request's branch, at `daemon.tier` or, as `bana:nightly`, at another ([The queue](#the-queue)); `none`: no label |
 | `daemon.token` | `gh` | the jobs' `GITHUB_TOKEN`: `gh` (the GitHub CLI's token, as `bana ci` gives it) or `none` (empty) |
 | `fix.rounds` | `5` | the rounds a fix may run after round 0 (1 to 100); *More rounds* adds as many again |
 | `fix.token` | `none` | a fix round's `GITHUB_TOKEN`: `none` (empty, and act runs with `--action-offline-mode`) or `gh` |
@@ -573,7 +634,10 @@ Logs stay on the machine.
 | `~/.bana/daemon.d/` | the machine's: the snapshot (`bana-manager`, `bin/bana`, `lib/`), `settings`, and `daemon.lock` (one daemon a machine) |
 | `~/.bana/daemon.d.new`, `.prev`, `.bad` | an install's: the snapshot it stages, the one before, and one that did not come up ([Upgrades](#upgrades)) |
 | `~/.bana/.upgrade-from` | where `bana` pointed into `~/.bana/src` before a release took its place |
-| `~/.bana/.no-upgrade-check` | there: the daemon does not ask for a newer bana ([Upgrades](#upgrades)) |
+| `~/.bana/.no-auto-upgrade` | there: the daemon does not update itself (`bana upgrade --auto off`) |
+| `~/.bana/.no-upgrade-check` | there: it does not ask for a newer bana either ([Upgrades](#upgrades)) |
+| `~/.bana/.went-back-from` | the release you went back from, which the daemon does not install again |
+| `~/.bana/upgrade.json`, `upgrade.log` | the last time the daemon updated itself, or tried: from which version, and what it printed |
 | `~/.bana/<prefix>/daemon/settings` | the project's settings, from bana.conf: while it is there, the project is added |
 | `~/.bana/<prefix>/daemon/paused` | there while the project is paused |
 | `~/.bana/<prefix>/src/` | the daemon's clone |
@@ -601,6 +665,9 @@ On loopback, behind the token in `~/.bana/manager-token` but for the health:
 | `GET /ci/v1/health` | `{daemon, global: true, port, machine, projects}` |
 | `GET /ci/v1/projects` | a line a project: `{prefix, repo, checkout, paused, error, queue, running, last}` |
 | `POST /ci/v1/projects` | read the projects' settings again (`bana add`, `remove`, `pause` and `resume` send it): start the new ones, start the changed ones again, drop the removed ones; the same answer |
+| `GET /ci/v1/queue` | the machine's queue in the order it runs, a line a build: `{prefix, id, ref, sha, tier, trigger, asked, job, queued_at, state, waiting}`; `state` is `running`, `queued` or `held` (paused) |
+| `POST /ci/v1/p/<prefix>/queue` | `{ref, tier?}`: fetches, then queues that branch at the back: `{build, ref, sha, tier, already, paused}`; 409 with the reason when it cannot |
+| `/ci/v1/p/<prefix>/pending` | `GET`: the branches nobody built, a line each, `{ref, sha, tier, at}`; `POST`: queues them, each with its `build` |
 | `/ci/v1/p/<prefix>/…` | the project's routes: `local`, `builds…`, `fixes…`, `releases…`, `daemon` (`{paused}`), `daemon/poll`, `queue/clear`, and the runner pool's. 404 for a project not added, 503 for one the daemon cannot start |
 | `POST /ci/v1/p/<prefix>/builds` | *Run now*: `{ref, tier, job}`, `job` optional (a workflow job id: that job and the jobs it needs); `{build}`; 400 for a ref, tier or job it refuses, 422 for a body of any other shape (an unknown key, a `job` list) |
 
@@ -630,6 +697,7 @@ bana daemon poke [PROJECT]     # fetch now, rather than at the next poll (every 
 bana daemon run [--build]      # in the foreground, for debugging (--build: from this checkout first)
 bana daemon uninstall [--purge] # stop and remove it; the projects stay (--purge: bana remove --purge each)
 bana add | list | remove | pause | resume   # the projects (above)
+bana queue [add | pending | all | clear]    # the queue (above)
 ```
 
 `bana daemon` runs anywhere; `open` and `poke` take this checkout's project by default. On Linux the daemon runs

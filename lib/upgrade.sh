@@ -8,13 +8,18 @@
 #     --check          only say whether a newer one is out (exit 10 when it is)
 #     --now            the daemon restarts at once, even while a build runs (it runs again once)
 #     --yes            no question (an older release than this one is a downgrade: it asks)
+#   bana upgrade --auto [on|off]   whether the daemon installs new releases by itself (it does,
+#                    between two builds, minutes after one is out)
+#
+# The daemon runs this too, as bana upgrade vX.Y.Z with BANA_UPGRADE_LOG, where its output goes.
+# After a downgrade it leaves the release you went back from alone (~/.bana/.went-back-from).
 #
 # A bana from the old install.sh (a checkout in ~/.bana/src) moves to the releases: its
 # command becomes the release's, and ~/.bana/src stays until you remove it. To go back to
 # the release before: bana upgrade vX.Y.Z (the installer keeps it). A git checkout of bana,
 # or a submodule, updates with git instead. BANA_RELEASES names another releases page.
 
-upgrade_usage() { awk '/^#   bana upgrade/, /^#     --yes/ { sub(/^# ?/, ""); print }' "$bana_root/lib/upgrade.sh" >&2; exit 2; }
+upgrade_usage() { awk '/^#   bana upgrade/ { p = 1 } /^#$/ { p = 0 } p { sub(/^# ?/, ""); print }' "$bana_root/lib/upgrade.sh" >&2; exit 2; }
 
 up_tag_re='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
 
@@ -70,8 +75,33 @@ up_latest() { # RELEASES
   case $to in */tag/*) echo "${to##*/tag/}" ;; esac
 }
 
+# Whether the daemon installs new releases itself: said, or set.
+up_auto() { # [on|off]
+  local off=$base_home/.no-auto-upgrade
+  case ${1:-} in
+  '') ;;
+  on) rm -f "$off" "$base_home/.no-upgrade-check" ;;
+  off) mkdir -p "$base_home" && touch "$off" ;;
+  *) upgrade_usage ;;
+  esac
+  if [[ -e $off ]]; then echo "bana does not update itself: bana upgrade does it, bana upgrade --auto on changes that"
+  elif [[ -e $base_home/.no-upgrade-check ]]; then echo "bana does not ask for new releases ($base_home/.no-upgrade-check): bana upgrade --auto on changes that"
+  elif ! grep -q '^command = ' "$machine_dir/settings" 2>/dev/null; then
+    case $(bana_kind) in
+    release) echo "The daemon is not this release's yet, so it does not update itself: bana daemon install" ;;
+    *) echo "bana updates itself when it is a release's, and this one is not ($(bana_kind)): curl -fsSL $(up_releases)/latest/download/install.sh | sh, then bana daemon install" ;;
+    esac
+  else echo "bana updates itself between two builds, minutes after a release is out; bana upgrade --auto off stops that"; fi
+}
+
 upgrade_main() {
   local tag='' named='' check='' now='' yes='' kind base was to tmp f want got prefix bindir='' l st=0 proto
+  [[ -z ${BANA_UPGRADE_LOG:-} ]] || exec >"$BANA_UPGRADE_LOG" 2>&1
+  if [[ ${1:-} == --auto ]]; then
+    (($# <= 2)) || upgrade_usage
+    up_auto "${2:-}"
+    return 0
+  fi
   while (($#)); do
     case $1 in
     --check) check=1 ;;
@@ -160,7 +190,10 @@ upgrade_main() {
     warn "$bindir/bana points to $(cat "$base_home/.upgrade-from") again"
   fi
   ((st == 0)) || exit "$st"
+  # Gone back: the daemon would take the newest again within minutes.
+  if [[ $was == '<' ]]; then echo "v$BANA_VERSION" >"$base_home/.went-back-from"; else rm -f "$base_home/.went-back-from"; fi
   "$bindir/bana" version
+  [[ $was != '<' ]] || echo "bana does not install v$BANA_VERSION again by itself: it waits for a newer one"
   if [[ $kind == legacy ]]; then
     echo "$base_home/src is no longer used: rm -rf $base_home/src (to go back: ln -sfn $base_home/src/bin/bana $bindir/bana)"
   fi

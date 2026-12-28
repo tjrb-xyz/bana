@@ -449,8 +449,10 @@ check "more: passes" same "$st" 0
 check "more: each matrix entry, under its own name" same "$(grep -cxE '✓ m-[12]' "$T/more.out")" 2
 h1=$(sed -n 's/.*| m1 host \([^ ]*\) start.*/\1/p' "$ci/last.log") h2=$(sed -n 's/.*| m2 host \([^ ]*\) start.*/\1/p' "$ci/last.log")
 check "more: in a container each" same "$([[ -n $h1 && -n $h2 && $h1 != "$h2" ]] && echo apart)" apart
-e1=$(sed -n 's/.*| m1 end \([0-9]*\).*/\1/p' "$ci/last.log") s2=$(sed -n 's/.*| m2 host [^ ]* start \([0-9]*\).*/\1/p' "$ci/last.log")
-check "more: one after the other" same "$([[ -n $e1 && -n $s2 ]] && ((e1 < s2)) && echo in-turn)" in-turn
+# Either may be first: act's dry run starts a job's entries at once, and names them as they come.
+m_at() { sed -n "s/.*| m$1 $2 \([0-9]*\).*/\1/p" "$ci/last.log"; } # N WHAT: its time
+s1=$(m_at 1 'host [^ ]* start') e1=$(m_at 1 end) s2=$(m_at 2 'host [^ ]* start') e2=$(m_at 2 end)
+check "more: one after the other" same "$([[ -n $s1 && -n $e1 && -n $s2 && -n $e2 ]] && ((e1 < s2 || e2 < s1)) && echo in-turn)" in-turn
 check "more: gated, which the probe cannot see, runs" grep -qx '✓ gated' "$T/more.out"
 check "more: on Docker's bridge (act.network's bridge)" has "$ci/last.log" "| gated nics 1"
 check "more: gated2, behind it, runs in a container too" same \
