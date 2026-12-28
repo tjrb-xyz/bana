@@ -1,16 +1,22 @@
-//! Releases: a tag's build that bana asks to publish, and what Publish runs.
+//! Releases: a build that bana asks to publish, and what Publish runs.
 //!
-//! The owner pushes a tag; bana never makes, moves or deletes one. A build of
-//! a tag at `daemon.tag_tier` makes its record, `releases/<tag>.json` in the
-//! daemon's directory, and bana asks only when that build passed with files
-//! for a release, and again after a publish failed. Nothing is published
-//! without the owner's click: the page's Publish, with the rev of the notes
-//! the owner saw.
+//! A release starts in one of two ways, and `releases/<tag>.json` in the
+//! daemon's directory is its record:
+//! - the owner makes one from a green build (`bana release`, or the page):
+//!   it asks at once, and Publish makes the tag, at the commit built;
+//! - the owner pushes a tag: its build at `daemon.tag_tier` makes the record,
+//!   and bana asks when that build passed with files for a release.
+//!
+//! bana never moves or deletes a tag, and asks again after a publish failed.
+//! Nothing is published without the owner's click: the page's Publish, with
+//! the rev of the notes the owner saw.
+//!
+//! What is published is the release's package ([`crate::package`]).
 //!
 //! States:
 //! - building: the tag's build is queued or runs; the notes can be edited;
 //! - blocked: it failed, or left no files for a release (`reason`);
-//! - asking: it passed with files: the page's card, 🧱 `v0.1.0?`, and
+//! - asking: it passed: the page's card, 🧱 `v0.1.0?`, and
 //!   `bana daemon status` ask;
 //! - publishing: `gh release create` runs ([`crate::daemon`]'s publish task);
 //! - published: with its URL; failed: with gh's words, and bana asks again;
@@ -27,6 +33,7 @@
 //! This module is the pure part; the daemon runs git and gh.
 
 use crate::notes::{self, Changes, Check, Previous};
+use crate::package::Package;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -91,8 +98,13 @@ pub struct Release {
     pub state: State,
     /// The tagged commit its build built.
     pub sha: String,
-    /// The build that decides: the newest of the tag at the tag tier.
+    /// The build that decides: the newest of the tag at the tag tier, or the
+    /// one the owner made it from.
     pub build: u64,
+    /// Made from a build ([`from_build`]): Publish makes the tag, when it is
+    /// not on origin yet.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub makes_tag: bool,
     /// Why it is blocked, or why the publish failed (gh's last lines).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -123,6 +135,12 @@ pub struct Release {
     /// The notes before the last save.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prev_notes: Option<Notes>,
+    /// The package made for the notes' rev, or why it could not be.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub package: Option<Package>,
+    /// The day CHANGELOG.md gives the version once Publish ran.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub day: Option<String>,
     /// What the publish does now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<String>,
@@ -141,6 +159,29 @@ pub struct Release {
 }
 
 impl Release {
+    /// Build `build` of `sha` decides it from here on.
+    fn takes(&mut self, state: State, sha: &str, build: u64, now: i64) {
+        if self.sha != sha {
+            (self.previous, self.changes) = (None, None);
+        }
+        (self.state, self.sha, self.build, self.seed) = (state, sha.to_string(), build, true);
+        (self.reason, self.progress, self.url, self.answered_at) = (None, None, None, None);
+        (self.makes_tag, self.package) = (false, None);
+        self.updated_at = now;
+    }
+
+    /// Its package is to be made: bana asks about it (or did), its changes
+    /// were looked for, and the last one was for other notes or another build.
+    pub fn wants_package(&self) -> bool {
+        matches!(self.state, State::Asking | State::Failed | State::Dismissed)
+            && !self.seed
+            && self.notes.is_some()
+            && self
+                .package
+                .as_ref()
+                .is_none_or(|p| (p.build, p.rev) != (self.build, self.rev()))
+    }
+
     /// The notes' rev: 0 before any.
     pub fn rev(&self) -> u64 {
         self.notes.as_ref().map_or(0, |n| n.rev)
@@ -205,13 +246,47 @@ pub fn queued(
             ..Release::default()
         },
     };
-    if r.sha != sha {
-        (r.previous, r.changes) = (None, None);
-    }
-    (r.state, r.sha, r.build, r.seed) = (State::Building, sha.to_string(), build, true);
-    (r.reason, r.progress, r.url, r.answered_at) = (None, None, None, None);
-    r.updated_at = now;
+    r.takes(State::Building, sha, build, now);
     Some(r)
+}
+
+/// The owner makes `tag`'s release from build `build` of `sha`, which passed:
+/// the record it makes or takes over, asking, with its previous release and
+/// changes to find.
+pub fn from_build(
+    old: Option<&Release>,
+    tag: &str,
+    sha: &str,
+    build: u64,
+    now: i64,
+) -> Result<Release, Error> {
+    if !valid_tag(tag) || notes::version(tag).is_none() {
+        return Err(Error::Bad(format!(
+            "{tag:?} is not a version: v0.2.0, or v0.2.0-rc1 for a prerelease"
+        )));
+    }
+    let mut r = match old {
+        Some(r) if r.state == State::Published => {
+            return Err(Error::Refused(format!(
+                "{tag} is published: pick the next version"
+            )))
+        }
+        Some(r) if matches!(r.state, State::Building | State::Publishing) => {
+            return Err(Error::Refused(format!(
+                "{tag} is {} (build #{})",
+                r.state.as_str(),
+                r.build
+            )))
+        }
+        Some(r) => r.clone(),
+        None => Release {
+            tag: tag.to_string(),
+            ..Release::default()
+        },
+    };
+    r.takes(State::Asking, sha, build, now);
+    r.makes_tag = true;
+    Ok(r)
 }
 
 /// Build `build` ended, or left the queue: Ok when it passed with files for
@@ -846,7 +921,7 @@ pub fn not_built(declared: &[String], built: &[String]) -> Vec<String> {
 }
 
 /// A key's value in a bana.conf's text: the last line that sets it.
-fn conf_value(conf: &str, key: &str) -> Option<String> {
+pub fn conf_value(conf: &str, key: &str) -> Option<String> {
     let mut found = None;
     for line in conf.lines() {
         if line.trim_start().starts_with('#') {

@@ -11,6 +11,7 @@
 # api graphql answers each nN:issueOrPullRequest(number:N) alias from FAKE_PRS/N.json (the
 # node), and like GitHub gives null and an error, and exits 1, for a number it lacks;
 # api -X POST repos/O/R/releases/generate-notes gives notes naming the tags it was given.
+# api repos/O/R/releases?per_page=100 lists FAKE_RELEASE_STORE's, with their notes.
 # With FAKE_GH_STORE (a directory), GitHub's repositories as bana split uses them
 # (gh_store, below, has the layout and the calls it answers).
 echo "gh $*" >>"$FAKE_LOG"
@@ -439,6 +440,14 @@ case "$*" in
   if [ -n "$prev" ]; then full="https://github.com/$repo/compare/$prev...$tag"; else full="https://github.com/$repo/commits/$tag"; fi
   printf '{"name":"%s","body":"## What'"'"'s Changed\\n* Add C by @octo in https://github.com/%s/pull/5\\n\\n**Full Changelog**: %s"}\n' \
     "$tag" "$repo" "$full" ;;
+"api repos/"*"/releases?per_page="*)
+  out=''
+  for d in "${store:-/nowhere}"/*/; do
+    [ -d "$d" ] || continue
+    out="$out${out:+,}$(view_json "${d%/}" "$(basename "$d")" o/r |
+      sed 's/^{"tagName":/{"tag_name":/; s/,"isDraft":/,"published_at":"2026-12-01T10:00:00Z","draft":/; s/,"isPrerelease":/,"prerelease":/')"
+  done
+  printf '[%s]\n' "$out" ;;
 *registration-token*) echo REG-TOKEN ;;
 *remove-token*) echo REMOVE-TOKEN ;;
 *"-X PUT"*labels*) echo '{}' ;;

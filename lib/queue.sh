@@ -27,11 +27,9 @@ q_ask() { # PATH [CURL-OPTIONS...]
     curl -sS --noproxy '*' --max-time 120 -H @- -w '\n%{http_code}' "$@" "http://127.0.0.1:$port$path" 2>/dev/null) ||
     die "The daemon does not answer on port $port: bana daemon status"
   q_body=${out%$'\n'*}
-  case ${out##*$'\n'} in
-  200) return 0 ;;
-  404) die "The daemon runs an older bana, without this: bana daemon install" ;;
-  esac
+  [[ ${out##*$'\n'} != 200 ]] || return 0
   q_body=$(d_text "$(d_flat <<<"$q_body")" error)
+  [[ ${out##*$'\n'} != 404 || -n $q_body ]] || die "The daemon runs an older bana, without this: bana daemon install"
   [[ -n $q_body ]] || q_body="the daemon answered ${out##*$'\n'}"
   return 1
 }

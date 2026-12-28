@@ -108,6 +108,7 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
       <pre class="mono error" id="release-reason" hidden></pre>
       <p id="release-url" hidden>On GitHub: <a id="release-link" href="#" target="_blank" rel="noopener"></a></p>
       <div class="wrap"><table id="release-files"></table></div>
+      <p class="muted" id="release-package" hidden></p>
       <p class="muted" id="release-not-built" hidden></p>
       <details id="release-tested-box" hidden><summary>Tested <span class="muted" id="release-tested-meta"></span></summary>
         <div class="wrap"><table id="release-tested"></table></div></details>
@@ -126,7 +127,7 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
       <div class="row">
         <button id="release-save" type="button">Save notes</button>
         <button id="release-publish" class="primary" type="button"
-          title="gh release create --verify-tag: these notes, then Tested and Install; the files SHA256SUMS lists, and SHA256SUMS">Publish</button>
+          title="The tag, when the release was made from a build; then gh release create --verify-tag: these notes, then Tested and Install; the package's files">Publish</button>
         <button id="release-dismiss" type="button">Not now</button>
       </div>
       <p class="error" id="release-error" hidden></p>
@@ -163,6 +164,8 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
           title="This job, and the jobs it needs, at its ref's head: it posts their statuses and leaves the commit's own build to come">Run this job…</button>
         <button id="build-fix" type="button" hidden
           title="A branch of its own at this commit, in a worktree of your checkout, and Claude Code there with a prompt that says what failed">Fix with Claude</button>
+        <button id="build-release" type="button" hidden
+          title="A package of this build: its files, README.md and CHANGELOG.md. You read it, then publish it on GitHub, or not">Release…</button>
         <a id="build-current" href="#">Show the current build</a>
       </div>
       <div id="fix" hidden>
@@ -580,7 +583,7 @@ async function renderBuild() {
     $("jobs").replaceChildren();
     $("log").replaceChildren();
     $("report").hidden = $("files").hidden = true;
-    $("build-cancel").hidden = $("build-rerun").hidden = $("build-runjob").hidden = $("build-fix").hidden = $("fix").hidden = true;
+    $("build-cancel").hidden = $("build-rerun").hidden = $("build-runjob").hidden = $("build-release").hidden = $("build-fix").hidden = $("fix").hidden = true;
     logState = null;
     return;
   }
@@ -602,6 +605,8 @@ async function renderBuild() {
   $("build-cancel").hidden = !(running || v.state === "queued");
   // A fix's round runs again through Claude's run_jobs, not Re-run (the daemon refuses it).
   $("build-rerun").hidden = !["success", "failure", "error"].includes(v.state) || !!v.fix;
+  // Made from any build of the whole workflow that passed; a release it decides already has its card.
+  $("build-release").hidden = v.state !== "success" || !!v.fix || !!v.job || !!v.files_problem;
   // Only a failure: a cancelled, timed-out or never-started build says nothing to fix.
   $("build-fix").hidden = v.state !== "failure";
   renderFix(id, v);
@@ -655,7 +660,7 @@ function renderFiles(id, dist) {
     const tr = document.createElement("tr");
     const b = text("button", "Download");
     b.type = "button";
-    b.addEventListener("click", () => download(id, f.name, b));
+    b.addEventListener("click", () => download(`/builds/${id}/files/`, f.name, b));
     const td = document.createElement("td");
     td.append(b);
     tr.append(text("td", f.name, "mono"), text("td", size(Number(f.bytes) || 0)),
@@ -672,10 +677,10 @@ function renderFiles(id, dist) {
 }
 
 // A download needs the token, so the file comes through fetch, then a blob.
-async function download(id, name, button) {
+async function download(from, name, button) {
   button.disabled = true;
   try {
-    const r = await fetch(`${apiBase()}/builds/${id}/files/${encodeURIComponent(name)}`, { headers: { authorization: "Bearer " + token } });
+    const r = await fetch(`${apiBase()}${from}${encodeURIComponent(name)}`, { headers: { authorization: "Bearer " + token } });
     if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.statusText);
     const a = document.createElement("a");
     a.href = URL.createObjectURL(await r.blob());
@@ -697,18 +702,18 @@ async function renderReport(id) {
     try { shown.report = await api("GET", `/builds/${id}/report`); } catch (e) { shown.report = { error: e.message, at: Date.now() }; }
   } else if (!miss) return; // drawn: the page's refresh keeps its scroll and selection
   const rep = shown.report, md = rep.markdown || "";
-  const lines = md.split("\n"), at = lines.findIndex((l) => l.startsWith("| Standard |"));
-  let end = at;
-  while (at >= 0 && end < lines.length && lines[end].startsWith("|")) end++;
-  const rows = at < 0 ? [] : [lines[at]].concat(lines.slice(at + 2, end));
+  const lines = md.split("\n"), top = lines.findIndex((l) => l.startsWith("| Standard |"));
+  let end = top;
+  while (top >= 0 && end < lines.length && lines[end].startsWith("|")) end++;
+  const rows = top < 0 ? [] : [lines[top]].concat(lines.slice(top + 2, end));
   $("report-table").replaceChildren(...rows.map((l, i) => {
     const tr = document.createElement("tr");
     tr.append(...mdCells(l).map((c) => text(i ? "td" : "th", c)));
     return tr;
   }));
-  const head = at < 0 ? [] : lines.slice(0, at);
+  const head = top < 0 ? [] : lines.slice(0, top);
   $("report-head").textContent = rep.error ? "No report: " + rep.error : head.join(" ").replace(/^# /, "").replace(/\s+/g, " ").trim();
-  $("report-text").textContent = (at < 0 ? lines : lines.slice(end)).join("\n").trim();
+  $("report-text").textContent = (top < 0 ? lines : lines.slice(end)).join("\n").trim();
   $("report-text").hidden = !$("report-text").textContent;
   $("report-copy").hidden = $("report-download").hidden = !md;
 }
@@ -964,22 +969,37 @@ function drawRelease() {
   const p = v.previous;
   add(p ? (p.tag ? `since ${p.tag}` : "the first release") + ` (${p.how})` : v.seed_error ? "no changes: " + v.seed_error : "finding the previous release…");
   const c = v.changes && v.changes.counts;
+  if (v.makes_tag && !["publishing", "published"].includes(v.state)) add(`Publish makes the tag ${v.tag}`);
   if (c) add(`${c.prs} pull request${c.prs === 1 ? "" : "s"}, ${c.other} other change${c.other === 1 ? "" : "s"}`);
   if (v.reason) { $("release-reason").hidden = false; $("release-reason").textContent = v.reason; }
   const url = githubUrl(v.url);
   if (url) { $("release-url").hidden = false; $("release-link").href = url; $("release-link").textContent = url; }
   $("release-files").replaceChildren(...(v.files || []).map((f) => {
     const tr = document.createElement("tr");
-    tr.append(text("td", f.name, "mono"), text("td", size(Number(f.bytes) || 0)), text("td", f.platform || "", "muted"));
+    const td = document.createElement("td");
+    if (v.package) {
+      const b = text("button", "Download");
+      b.type = "button";
+      b.addEventListener("click", () => download(`/releases/${encodeURIComponent(v.tag)}/files/`, f.name, b));
+      td.append(b);
+    }
+    tr.append(text("td", f.name, "mono"), text("td", size(Number(f.bytes) || 0)), text("td", f.platform || "", "muted"), td);
     return tr;
   }));
+  const pack = $("release-package");
+  pack.replaceChildren();
+  if (v.package) pack.append("The package, to publish here or anywhere: ", text("code", v.dir));
+  else if (v.package_error) pack.append("No package: " + v.package_error);
+  else if (["asking", "failed", "dismissed"].includes(v.state)) pack.append("Making the package…");
+  pack.hidden = !pack.childNodes.length;
+  pack.className = v.package_error && !v.package ? "error" : "muted";
   const nb = v.not_built || [];
   if (nb.length) { $("release-not-built").hidden = false; $("release-not-built").textContent = "not built: " + nb.join(", "); }
-  const t = (v.tested || "").split("\n"), at = t.findIndex((l) => l.startsWith("|"));
-  if (at >= 0) {
+  const t = (v.tested || "").split("\n"), top = t.findIndex((l) => l.startsWith("|"));
+  if (top >= 0) {
     $("release-tested-box").hidden = false;
-    $("release-tested-meta").textContent = t.slice(0, at).join(" ").trim();
-    const rows = [t[at]].concat(t.slice(at + 2).filter((l) => l.startsWith("|")));
+    $("release-tested-meta").textContent = t.slice(0, top).join(" ").trim();
+    const rows = [t[top]].concat(t.slice(top + 2).filter((l) => l.startsWith("|")));
     $("release-tested").replaceChildren(...rows.map((l, i) => {
       const tr = document.createElement("tr");
       tr.append(...mdCells(l).map((x) => text(i ? "td" : "th", x)));
@@ -1021,7 +1041,7 @@ function drawRelease() {
   // bana split: the code is private, and the release goes to its public repository.
   $("release-public").hidden = !(v.public_repo && open);
   $("release-public").textContent = v.public_repo ? `These notes and files become public on ${v.public_repo}.` : "";
-  $("release-publish").hidden = !["asking", "failed", "dismissed"].includes(v.state);
+  $("release-publish").hidden = !["asking", "failed", "dismissed"].includes(v.state) || !n.rev;
   $("release-publish").textContent = `Publish ${v.tag}`;
   $("release-dismiss").hidden = !["asking", "failed"].includes(v.state);
   $("release-hint").textContent = [v.install ? `Install it here: ${v.install}.` : "",
@@ -1081,6 +1101,8 @@ $("release-publish").addEventListener("click", async () => {
   const title = $("release-name").value.trim() || r.v.default_title;
   let ask = `Publish ${r.tag} on GitHub (${r.v.public_repo || (local ? local.repo : "")}${r.v.public_repo ? ", public" : ""}) as "${title}", with the notes ${notesBy(n)} (rev ${Number(rev)}, `
     + `saved ${new Date(n.saved_at * 1000).toLocaleString()}) and its ${k} file${k === 1 ? "" : "s"}?`;
+  if (r.v.makes_tag) ask += ` bana makes the tag ${r.tag} at ${shortSha(r.v.sha)}.`;
+  if (r.v.makes_tag && !(r.v.build || {}).files) ask = `Build #${Number((r.v.build || {}).id)} uploaded no files: this release is its README, its CHANGELOG and GitHub's own copy of the source.\n\n` + ask;
   if (r.swapped) ask = `The notes changed while this page was open: rev ${Number(rev)} (${notesBy(n)}) is not the rev ${r.swapped.from} you had. Read them first.\n\n` + ask;
   if (!confirm(ask)) return;
   try { await api("POST", `/releases/${encodeURIComponent(r.tag)}/publish`, { rev }); r.error = null; r.swapped = null; } catch (e) { r.error = "Publish: " + e.message; }
@@ -1234,6 +1256,17 @@ $("build-rerun").addEventListener("click", async () => {
   if (!askRun(`Re-run build #${shown.id}: `, v.job, `${shortRef(v.ref || "")} at ${shortSha(v.sha)} (the same commit)`, v.tier)) return;
   const r = await actLocal("POST", `/builds/${shown.id}/rerun`);
   if (r && r.build) location.hash = at("build=" + Number(r.build));
+});
+// A release from this build: its card, with the package to read; nothing is published here.
+$("build-release").addEventListener("click", async () => {
+  if (!shown) return;
+  const id = shown.id;
+  let next = "";
+  try { next = (await api("GET", "/next-version")).tag || ""; } catch (e) {}
+  const tag = (prompt(`Release build #${id} as which version? It makes a package to read; nothing is published yet.`, next) || "").trim();
+  if (!tag) return;
+  const r = await actLocal("POST", "/releases", { tag, build: id });
+  if (r && r.tag) location.hash = at("release=" + encodeURIComponent(r.tag));
 });
 $("files-copy").addEventListener("click", () => {
   const cmd = $("files-cmd").textContent;
