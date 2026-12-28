@@ -245,15 +245,29 @@ jobs:
           set -euo pipefail
           bin=manager/target/debug/bana-manager
           post() { "$bin" post-status --repo "$GITHUB_REPOSITORY" --sha "$SHA" --context bana-selftest "$@"; }
-          # This run's own newest status: a pull request's runs post to the same commit at once.
+          # The status with this description, once GitHub lists it: a read right after the
+          # post can miss it. This run's ID is in it, because a pull request's runs post to
+          # the same commit at once.
           me="(run $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT)"
           back() {
-            gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses?per_page=100" \
-              --jq "[.[] | select(.context == \"bana-selftest\" and (.description | endswith(\"$me\")))][0] | \"\(.state) \(.target_url // \"none\")\""
+            local got
+            for _ in {1..15}; do
+              got=$(gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses?per_page=100" \
+                --jq "[.[] | select(.context == \"bana-selftest\" and .description == \"$1\")][0] | select(.) | \"\(.state) \(.target_url // \"none\")\"")
+              if [ -n "$got" ]; then
+                echo "$got"
+                return
+              fi
+              sleep 2
+            done
+            echo "GitHub does not list the status \"$1\" after 30 s" >&2
+            return 1
           }
+          link="bana's self-test: a loopback link $me"
+          nolink="bana's self-test: no link $me"
           url="http://127.0.0.1:8470/#build=1&job=selftest"
-          if post --state pending --description "bana's self-test: a loopback link $me" --target-url "$url" 2>"$RUNNER_TEMP/err"; then
-            got=$(back)
+          if post --state pending --description "$link" --target-url "$url" 2>"$RUNNER_TEMP/err"; then
+            got=$(back "$link")
             echo "read back: $got"
             if [ "$got" = "pending $url" ]; then verdict="GitHub accepts a loopback target_url"
             else verdict="GitHub took the status, but its target_url reads back as: $got"; fi
@@ -264,8 +278,8 @@ jobs:
           fi
           echo "$verdict"
           echo "$verdict" >>"$GITHUB_STEP_SUMMARY"
-          post --state success --description "bana's self-test: no link $me"
-          got=$(back)
+          post --state success --description "$nolink"
+          got=$(back "$nolink")
           echo "read back: $got"
           test "$got" = "success none"
 
