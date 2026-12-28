@@ -350,6 +350,22 @@ check "daemon ci: then the run, which fetches none" grep -q -- '--json --action-
 # Each label's last -P (act takes the last) in the fetch's dry run: the image, never the host.
 last_maps() { tr ' ' '\n' <"$FAKE_STATE/act.probe" | awk 'p { split($0, kv, "="); m[kv[1]] = kv[2] } { p = ($0 == "-P") } END { for (k in m) print m[k] }' | sort -u; }
 check "daemon ci: the fetch runs no host step: each label goes to the image (systemd's to the probe's)" same "$(last_maps | tr '\n' ' ')" "bana-systemd-probe catthehacker/ubuntu:act-24.04 "
+# act's cache: an action with a .gitignore (and a file it names, committed all the same), one without.
+for a in up@v4 plain@v1; do
+  git init -q "$T/actions/$a"
+  mkdir -p "$T/actions/$a/lib" && echo x >"$T/actions/$a/lib/x.js"
+  [[ $a != up@* ]] || echo lib/ >"$T/actions/$a/.gitignore"
+  git -C "$T/actions/$a" add -Af . && git -C "$T/actions/$a" -c user.name=t -c user.email=t@t commit -q -m one
+done
+mkdir -p "$T/actions/0a1b@2/hostexecutor" && echo x >"$T/actions/0a1b@2/.gitignore"
+GIT_DIR=$src/.git BANA_PROJECT_ROOT=$src BANA_ACT_LOCKED=1 bash "$bana" ci quick --event event.json -- --action-cache-path "$T/actions" --json >/dev/null
+check "daemon ci: a cached action loses its .gitignore, which two jobs' copies raced for" test ! -e "$T/actions/up@v4/.gitignore"
+check "daemon ci: and no checkout brings it back" same \
+  "$(git -C "$T/actions/up@v4" ls-files -v .gitignore) $(git -C "$T/actions/up@v4" status --porcelain | wc -l | tr -d ' ')" "S .gitignore 0"
+check "daemon ci: its other files stay" test -s "$T/actions/up@v4/lib/x.js"
+check "daemon ci: an action without one is left alone" same "$(git -C "$T/actions/plain@v1" ls-files -v)" "H lib/x.js"
+check "daemon ci: so is what is no action's clone" test -s "$T/actions/0a1b@2/.gitignore"
+check "daemon ci: and the checkout, under a hook's GIT_DIR" same "$(git -C "$src" ls-files -v | grep -c '^S')" 0
 check "daemon ci: BANA_PROJECT_ROOT does not reach act's jobs" lacks "$FAKE_STATE/act.env" "BANA_PROJECT_ROOT="
 check "daemon ci: nor BANA_ACT_LOCKED" lacks "$FAKE_STATE/act.env" "BANA_ACT_LOCKED="
 check "daemon ci: BANA_ACT_LOCKED=1 leaves the lock to the daemon" test ! -e "$HOME/.bana/act.lock"

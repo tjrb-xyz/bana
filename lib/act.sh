@@ -270,6 +270,7 @@ act_main() {
   if [[ -z $dry ]]; then
     act_sd
     act_actions
+    act_ignores "$sd_cache"
   fi
   if [[ -n $act_sys ]]; then
     # Jobs that need systemd: bash stays act's parent, and runs them after it (act_both). The
@@ -379,6 +380,21 @@ act_actions() {
   done
   act "${args[@]}" ${dry[@]+"${dry[@]}"} -n --concurrent-jobs 1 >/dev/null 2>&1 || true
   args+=(--action-offline-mode)
+}
+
+# act's cached actions, without their .gitignore for good. act removes it before it copies an
+# action to a job, and its next checkout of the action, for any job, puts it back: of two jobs
+# that run together and use one action, one found it gone halfway, and the build ended with
+# "remove .../.gitignore: no such file or directory". act's checkouts leave a file alone that
+# the index marks skip-worktree, as git's do. Before each run, for the actions it just fetched.
+act_ignores() { # CACHE
+  local a
+  for a in "$1"/*@*/; do
+    [[ -d $a.git ]] || continue
+    if env -u GIT_DIR -u GIT_WORK_TREE -u GIT_INDEX_FILE git -C "$a" update-index --skip-worktree .gitignore 2>/dev/null; then
+      rm -f "$a.gitignore"
+    fi
+  done
 }
 
 # act's output on its way to the daemon. If the daemon dies, its pipes close: act, a Go
