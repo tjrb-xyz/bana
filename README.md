@@ -389,6 +389,7 @@ install.bin = ~/.local/bin             # where commands are linked (--bin-dir, I
 install.config = ~/.config/example     # the settings: given to the hook, removed only by --purge
 install.env.EXAMPLE_LOG_DIR = ~/Library/Logs/example   # given to the hook (~ is the home)
 release.files = example-*.tar.gz example-*.deb         # the files that are the release (default *)
+release.readme = docs/USERS.md                         # a release's README.md (default: the project's)
 release.platforms = linux-arm64 linux-x64 macos-arm64  # the release's page lists those with no archive
 ```
 
@@ -409,29 +410,47 @@ Every value must be printable ASCII.
 
 ## Releases
 
-With the daemon and `daemon.tags = v*`, a tag you push is a release candidate: bana builds it at
-`daemon.tag_tier`, and when that build passes with its files, asks whether to publish it. You choose the version
-and make the tag; bana never makes, moves or deletes one.
+Any build of the whole workflow that passed can be a release. Pick its version, read what it holds, then publish it, or not:
 
 ```sh
 gh auth refresh -h github.com -s workflow  # once, before the first release: gh may need the workflow scope
+bana release v0.1.0              # from the newest green build (bana release v0.1.0 57: from build #57)
+```
+
+The page's *Release…* button on a green build does the same. bana makes a package, one directory you can also
+hand to someone as it is, and opens the release's card on its page:
+
+| File | What |
+|---|---|
+| the build's files | what its jobs uploaded ([a build's files](docs/DAEMON.md#a-builds-files)), those `release.files` names |
+| `README.md` | the project's, at the commit built (`release.readme` names another file); without one, a short one that lists the files and how to install them |
+| `CHANGELOG.md` | the project's, with this version's notes on top (your repository's own stays as it is); without one, these notes and those of the releases before |
+| `install.sh`, `install.ps1` | the installers, when the files hold archives they can install |
+| `SHA256SUMS` | the checksums of all of them |
+
+The notes come from git: every commit on the first-parent line since the previous release, as a pull request (a
+merge or a squash, `Title (#12)`) or as another change. You edit them on the page, or ask Claude Code in the
+checkout, where `bana add` registered bana's tools: *write the release notes for v0.1.0*. Claude reads the release
+and the pull requests, writes notes for the project's users and saves them for you to review; it cannot publish.
+`CHANGELOG.md` follows the notes.
+
+*Publish v0.1.0* checks the files against `SHA256SUMS`, and that the previous release is still the one the notes
+start from. Then it makes the git tag v0.1.0 (annotated, at the commit built), pushes it, and runs
+`gh release create v0.1.0 --verify-tag` with the package's files and the notes, with a `## Tested` section (the CI
+report's table) and an `## Install` section. A version with a `-` (`v0.2.0-rc1`) is a prerelease; a hotfix of an
+older line never becomes Latest. Nothing is tagged or published without your click: not from the terminal or the
+menu bar, not by Claude.
+
+**From a tag.** With `daemon.tags = v*`, a tag you push yourself is a release candidate: bana builds it at
+`daemon.tag_tier`, and when that build passes with its files, asks whether to publish it, with the same package.
+bana never moves or deletes a tag.
+
+```sh
 git tag -a v0.1.0 -m "example 0.1.0" && git push origin v0.1.0
 bana daemon poke                 # fetch now: the push hook covers branches, not tags
 bana daemon status               # release v0.1.0: building (#57), then: waiting for your answer
-bana daemon open                 # the Release card: files, Tested, the notes; Publish v0.1.0 or Not now
+bana daemon open                 # the Release card: the package, Tested, the notes; Publish v0.1.0 or Not now
 ```
-
-While it builds, bana writes notes from git: every commit on the first-parent line since the previous release,
-as a pull request (a merge or a squash, `Title (#12)`) or as another change. You edit them on the page, or ask
-Claude Code in the checkout, where `bana add` registered bana's tools: *write the release notes for v0.1.0*. Claude reads the release and the pull requests, writes notes for the project's users and saves them
-for you to review; it cannot publish.
-
-*Publish v0.1.0* checks the files against `SHA256SUMS`, that the tag is still the commit built and that the
-previous release is still the one the notes start from, then runs
-`gh release create v0.1.0 --verify-tag` with the notes, a `## Tested` section (the CI report's table) and an
-`## Install` section, and uploads the files `release.files` names, the installers and `SHA256SUMS`. A tag with a
-`-` after its version (`v0.2.0-rc1`) is a prerelease; a hotfix of an older line never becomes Latest. Nothing is
-published without your click: not from the menu bar, not by Claude.
 
 People install a release with its installer, from GitHub:
 
@@ -689,8 +708,8 @@ workflow made:
    `flock`.
 7. `package` checks the machine's CPU is its target's. Under act a target of another CPU is left out with a
    notice rather than built mislabelled; on a pool a mismatch fails the job.
-8. `.github/bana.conf` has the `daemon.*` keys, with `daemon.tags = v*`, and `install.*` and `release.files`
-   for its releases.
+8. `.github/bana.conf` has the `daemon.*` keys, and `install.*` and `release.files` for its releases
+   (`daemon.tags = v*` when it releases from tags you push).
 
 On the MacBook, in the example's checkout:
 
@@ -714,9 +733,9 @@ Its first release, as a prerelease to try the whole path once (with `background-
 
 ```sh
 gh auth refresh -h github.com -s workflow
-git tag -a v0.1.0-rc1 -m "example 0.1.0-rc1" && git push origin v0.1.0-rc1 && bana daemon poke
-# 🧱 v0.1.0-rc1? when the release build passes: the notes (or ask Claude Code for better ones), then Publish
-gh release view v0.1.0-rc1 -R tjrb-xyz/example   # its files, the installers and SHA256SUMS
+# on the page: Run now, main at release; when it is green:
+bana release v0.1.0-rc1                      # read the notes (or ask Claude Code for better ones), then Publish
+gh release view v0.1.0-rc1 -R tjrb-xyz/example   # its files, README, CHANGELOG, the installers and SHA256SUMS
 gh release download v0.1.0-rc1 -R tjrb-xyz/example -p install.sh -O - | sh   # on the Mac, and on a Linux arm64 machine
 ```
 
@@ -743,6 +762,7 @@ bana fix [BUILD | last | --log FILE|-] [--open | --headless]   # and brief, list
 bana report [BUILD | last | --log FILE|-] [--json]   # the CI report, per standard
 bana installer DIST (--tag T | --label L)   # the project's install.sh, install.ps1 and SHA256SUMS
 bana install [BUILD | --from FILE|DIR]     # a daemon build's files, on this machine
+bana release VERSION [BUILD] [-p PROJECT] [--no-open]   # a release from a build that passed, to publish on the page
 bana mcp             # bana's tools for Claude Code, by hand (an MCP server on stdio)
 bana daemon install [--port N] [--no-tray | --tray] [--no-open] [--now]   # once a machine
 bana daemon status|log|open|poke|run|uninstall   # docs/DAEMON.md

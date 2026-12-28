@@ -18,6 +18,8 @@
 #                            out across the projects; add a branch, list the branches nobody built,
 #                            or queue them all (bana queue help)
 #   (an issue you label for Claude on GitHub is worked on here too: issue.label, docs/ISSUES.md)
+#   bana release VERSION [BUILD]   a release from a build that passed: a package with its files,
+#                            README and CHANGELOG, to read and publish on GitHub from bana's page
 #   bana split [on | off | plan | check | ci github|local | logs private|public ...]   the project's
 #                            builds and releases on a public repository's GitHub Actions, its code
 #                            private (bana split help; docs/SPLIT.md)
@@ -309,7 +311,7 @@ settings() {
     daemon.supersede daemon.token daemon.label issue.label issue.turns issue.budget_usd \
     fix.rounds fix.token fix.allow fix.turns fix.budget_usd \
     install.name install.bins install.hook install.hook_ps1 install.prefix install.bin install.config \
-    release.files release.platforms release.repo split.repo split.ci split.logs tart_name; do
+    release.files release.readme release.platforms release.repo split.repo split.ci split.logs tart_name; do
     case $k in
     repo) v=$repo ;; prefix) v=$prefix ;; vm) v=$vm ;; vm_x64) v=$vm_x64 ;; linux_user) v=$linux_user ;;
     hook.*) v=$(conf_path "$k") ;;
@@ -1039,6 +1041,15 @@ queue)
   # shellcheck source=SCRIPTDIR/../lib/queue.sh
   source "$bana_root/lib/queue.sh"
   queue_main "$@"
+  ;;
+release)
+  # shellcheck source=SCRIPTDIR/../lib/daemon.sh
+  source "$bana_root/lib/daemon.sh"
+  # shellcheck source=SCRIPTDIR/../lib/queue.sh
+  source "$bana_root/lib/queue.sh"
+  # shellcheck source=SCRIPTDIR/../lib/release.sh
+  source "$bana_root/lib/release.sh"
+  release_main "$@"
   ;;
 report) report "$@" ;;
 installer | install)

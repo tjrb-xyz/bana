@@ -1384,7 +1384,7 @@ impl Server {
         all["releases"][0]["tag"]
             .as_str()
             .map(String::from)
-            .ok_or_else(|| Fail::Tool("bana has no release yet: the owner pushes a tag that daemon.tags matches, and its green build at daemon.tag_tier is one".into()))
+            .ok_or_else(|| Fail::Tool("bana has no release yet: the owner makes one from a build that passed (bana release VERSION), or pushes a tag that daemon.tags matches".into()))
     }
 
     /// GET /ci/v1/releases/{tag}.

@@ -356,7 +356,8 @@ as it is, with a note.
 When the files include archives, `bana installer dist --label <tier>-<sha10>` (`--tag <tag>` for a tag) compiles
 the project's installer beside them, from the built commit's bana.conf, in at most 120 seconds. Then the zips
 go, so each file is kept once. The build's `dist` lists each file with its size, platform, and whether it is a
-release's (in `SHA256SUMS`: `release.files` and the installer), or its problem. The CI report's *Artifacts*
+release's (in `SHA256SUMS`: `release.files` and the installer), or its problem. Files with no archive among them (a `.dmg`,
+say) get `SHA256SUMS` alone. The CI report's *Artifacts*
 section lists what each upload gave. A problem never changes the build's result or its statuses.
 
 `GET /ci/v1/p/<prefix>/builds/<id>/files/<name>` serves a listed file, and nothing else. Install one on this machine with
@@ -369,55 +370,92 @@ put them, for that week; a fix round's go when it ends.
 
 ## Releases
 
-You choose the version and push the tag; bana never makes, moves or deletes one. With `daemon.tags = v*`:
+You choose the version, and the build it is made from:
 
 ```sh
 gh auth refresh -h github.com -s workflow   # once: publishing may need gh's workflow scope
+bana release v0.1.0                         # from the newest green build with files, else the newest green build
+bana release v0.1.0 57                      # from build #57
+bana release                                # which version comes next
+```
+
+*Release…* on a green build's page does the same. The build may be of any branch and tier, but of the whole
+workflow: not a fix's round, nor one job. bana makes the release's record, `releases/<tag>.json`, and asks at
+once: the page's card, `🧱 v0.1.0?` and *Publish v0.1.0…*, and `release v0.1.0: waiting for your answer` in `bana
+daemon status`. Making a version again, from another build, takes the release over and keeps its notes; a
+published version stays as it is.
+
+**From a tag you push.** With `daemon.tags = v*`, a pushed tag builds at `daemon.tag_tier` (or *Run now* the tag
+at that tier), even on a commit built already, and that build makes the tag's release. When it passes with files
+for a release (its `SHA256SUMS`), bana asks. A failed build, or one with no files, is blocked, and the card says
+why; a re-run takes the release over. bana never moves or deletes a tag.
+
+```sh
 git tag -a v0.1.0 -m "example 0.1.0" && git push origin v0.1.0
 bana daemon poke                            # or wait for the next fetch: the push hook covers branches only
 ```
 
-The pushed tag builds at `daemon.tag_tier` (or *Run now* the tag at that tier), even on a commit built already,
-and that build makes the tag's release, `releases/<tag>.json`. While it builds, bana finds the previous release
-(the nearest published release that is an ancestor, from one `gh release list`, leaving out prereleases for a
-final tag; local `v*` tags when gh fails, and it says so) and writes notes from git: each first-parent commit
-since then, as a pull request (`Merge pull request #12 …`, `Merge #12: …`, or a squash, `Title (#12)`) or as
-another change, so a direct push is never left out.
+**Notes and card.** bana finds the previous release (the nearest published release that is an ancestor, from
+one `gh release list`, leaving out prereleases for a final version; local `v*` tags when gh fails, and it says
+so) and writes notes from git: each first-parent commit since then, as a pull request (`Merge pull request
+#12 …`, `Merge #12: …`, or a squash, `Title (#12)`) or as another change, so a direct push is never left out.
+The card has the build, the previous release and how it was found, the package's files and the platforms not
+built (those `release.platforms` names with no archive), the CI report's table, and the title and notes to edit,
+with who saved them (git, Claude, you) and which pull requests of the range they leave out, name from outside
+it, or name twice. That check warns; it never stops a publish. The notes carry a rev: a save over newer notes,
+or a Publish of another rev than the page shows, is refused, so you and Claude never write over each other.
+Notes saved while you edit are offered (*Load rev 3*, your text kept below to copy, or *Save over rev 3*), never
+swapped in; notes saved while the page sat untouched are swapped in and flagged, and Publish's question names
+their rev, who saved them, and the title.
 
-When the build passes with files for a release (its `SHA256SUMS`), bana asks: the page's card, `🧱 v0.1.0?` and
-*Publish v0.1.0…*, and `release v0.1.0: waiting for your answer` in `bana daemon status`. A failed build, or one
-with no files, is blocked, and the card says why; a re-run takes the release over. The card has the build, the
-previous release and how it was found, the files and the platforms not built (those `release.platforms` names
-with no archive), the CI report's table, and the title and notes to edit, with who saved them (git, Claude,
-you) and which pull requests of the range they leave out, name from outside it, or name twice. That check warns;
-it never stops a publish. The notes carry a rev: a save over newer notes, or a Publish of another rev than the
-page shows, is refused, so you and Claude never write over each other. Notes saved while you edit are offered
-(*Load rev 3*, your text kept below to copy, or *Save over rev 3*), never swapped in; notes saved while the page
-sat untouched are swapped in and flagged, and Publish's question names their rev, who saved them, and the title.
+### The package
+
+While bana asks, it keeps the release's package in `builds/<id>/package/<tag>/`, and makes it again after each
+save of the notes: one directory, to publish or to hand to someone. The card says where it is and has a
+*Download* for each file.
+
+- **The build's files**: those its `SHA256SUMS` lists (`release.files`, default all it uploaded), checked
+  against it. A build that uploaded nothing makes a package of the texts alone, and Publish's question says so.
+- **`README.md`**: the one the build uploaded; else `release.readme`, a path in the repository; else the
+  project's README; else a short one, with the files, how to install them and how to check them. It is read at
+  the commit built. A path `release.readme` names that is not there stops the package, saying so.
+- **`CHANGELOG.md`**: the one the build uploaded; else the project's at the commit built, with this version's
+  notes over the newest version's, under an *Unreleased* section (one that has the version already stays as it
+  is); else this version's notes, then those of the GitHub releases before it. Nothing is committed: your
+  repository's own CHANGELOG.md stays as it is.
+- **`install.sh`, `install.ps1`**: compiled with `--tag <tag>` from the built commit's bana.conf, when the files
+  hold archives they can install.
+- **`SHA256SUMS`** over all of them.
+
+A package that could not be made says why on the card and in the terminal, and is tried again a minute later,
+when the card is read.
 
 *Publish v0.1.0*:
 
-1. checks every file against `SHA256SUMS`, and that the tag on origin (`git ls-remote`, through gh's sign-in) is
-   still the commit built: otherwise `v0.1.0 moved since build #57`;
+1. makes the package again from the notes you saw, checking every file against the build's `SHA256SUMS`, and
+   that a tag v0.1.0 on origin (`git ls-remote`, through gh's sign-in) is the commit built: otherwise `v0.1.0
+   moved since build #57`. A pushed tag's release needs its tag there;
 2. asks gh again for the previous release: when it is another than the notes started from (one published since,
    or local tags stood in while gh failed), it stops, and git's notes are written again from it;
 3. asks `gh release view v0.1.0`: if GitHub has the release already with these files (each asset's digest the
    sha256 in `SHA256SUMS`), it is recorded; with other files, it stops. A draft a killed publish left (its body
    the notes bana sent, only bana's files) is deleted, never the tag; any other draft, written on GitHub or by
    release-drafter, stays, and it stops: `a draft v0.1.0 is on GitHub (not bana's)`;
-4. runs `gh release create v0.1.0 -R OWNER/REPO --verify-tag --title "<install.name> v0.1.0" --notes-file …`
-   from `dist/`, with the files `SHA256SUMS` lists (`release.files`, and the installers) and `SHA256SUMS`
-   itself. The notes get `## Tested` (the report's table) and `## Install` (the one-liners), which no edit can
+4. makes the tag, for a release made from a build when origin has none: annotated, with the release's title, at
+   the commit built (`git tag --annotate`, then `git push origin refs/tags/v0.1.0` with gh's sign-in). The push
+   hook and `daemon.tags` build nothing for it. A tag pushed before gh fails stays, and the next Publish uses it;
+5. runs `gh release create v0.1.0 -R OWNER/REPO --verify-tag --title "<install.name> v0.1.0" --notes-file …`
+   from the package, with all its files. The notes get `## Tested` (the report's table) and `## Install` (the one-liners), which no edit can
    drop. `v0.1.0-rc1` gets `--prerelease`; a final version gets `--latest` only above every published final
    version, else `--latest=false`, so a hotfix of an older line never becomes Latest. It may take 30 minutes,
    under `caffeinate` on a Mac, and `releases/v0.1.0.log` keeps what gh said;
-5. records the release's URL, or gh's last lines, and bana asks again.
+6. records the release's URL, or gh's last lines, and bana asks again.
 
 One publish runs at a time. A restart in the middle of one leaves it failed (`interrupted`), and the next
 Publish cleans up whatever gh left. *Not now* stops the ask; the card stays open, and the tag build's row in
 the history links to it (`v0.1.0 dismissed`, `v0.1.0 published`), where *Publish* stays while the files are
-kept. Nothing is published without your click: the menu bar only opens the page, and no tool of Claude's
-publishes.
+kept. Nothing is tagged or published without your click: `bana release` and the menu bar only open the page, and
+no tool of Claude's publishes.
 
 ### Notes with Claude
 
@@ -462,7 +500,10 @@ The page and the MCP server use these, on loopback behind the token like the res
 | | |
 |---|---|
 | `GET …/releases` | the releases, the newest first |
-| `GET …/releases/<tag>` | one release: its state, build, previous release, files, not built, changes, title (and the default one), notes, their check, Tested |
+| `POST …/releases` | `{tag, build?}`: a release from that build, which passed (none: the newest with files, else the newest): `{tag, build, sha, ref, tier}`; 409 with the reason when it cannot. It publishes nothing |
+| `GET …/next-version` | `{tag}`: the version to offer next |
+| `GET …/releases/<tag>` | one release: its state, build, previous release, its package (`package`: it is made; `dir`, `files`, `package_error`), not built, changes, title (and the default one), notes, their check, Tested |
+| `GET …/releases/<tag>/files/<name>` | one of the package's files |
 | `PUT …/releases/<tag>/notes` | `{notes, title?, rev, source?}` (`you` or `claude`): the new rev and the check; 409 for another rev, or once it publishes |
 | `POST …/releases/<tag>/publish` | `{rev}`: 202, and the publish runs; 409 unless bana asks (or it failed, or was dismissed), the rev is the notes' now, and no other publish runs |
 | `POST …/releases/<tag>/dismiss` | *Not now* |
@@ -646,7 +687,7 @@ Logs stay on the machine.
 | `~/.bana/<prefix>/daemon/settings` | the project's settings, from bana.conf: while it is there, the project is added |
 | `~/.bana/<prefix>/daemon/paused` | there while the project is paused |
 | `~/.bana/<prefix>/src/` | the daemon's clone |
-| `~/.bana/<prefix>/builds/<id>/` | each build: `build.json`, `act.jsonl` (act's log), `systemd.log` (the act in each systemd container, all of it), `event.json`, `results.jsonl` and `report.md` (the CI report), `artifacts/` (act's), `dist/` (a green build's files and installer) |
+| `~/.bana/<prefix>/builds/<id>/` | each build: `build.json`, `act.jsonl` (act's log), `systemd.log` (the act in each systemd container, all of it), `event.json`, `results.jsonl` and `report.md` (the CI report), `artifacts/` (act's), `dist/` (a green build's files and installer), `package/<tag>/` (a release's package) |
 | `~/.bana/<prefix>/act-cache/` | act's actions, and the macOS jobs' copies while they run |
 | `~/.bana/<prefix>/releases/` | each release: `<tag>.json`, `<tag>.log` (what gh said when it was published) and `<tag>.notes.md` (what went on GitHub) |
 | `~/.bana/<prefix>/fix/` | *Fix with Claude* and `bana fix`: each fix's worktree, and beside it `<sha7>.d/` with its brief and `rounds.json` ([FIX.md](FIX.md)); `issue-12` and `issue-12.d/` for [an issue](ISSUES.md) |

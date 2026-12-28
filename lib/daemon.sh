@@ -169,6 +169,13 @@ d_val() { # FLAT PATH
 # A string value as text: its \" and \\ undone.
 d_text() { d_val "$@" | sed 's/\\"/"/g; s/\\\\/\\/g'; } # FLAT PATH
 
+# Opens URL in the browser; fails where there is none.
+d_browse() { # URL
+  if [[ $os == Darwin ]]; then open "$1"
+  elif command -v xdg-open >/dev/null && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then xdg-open "$1"
+  else return 1; fi
+}
+
 d_ago() { # SECONDS
   local s=$1
   if ((s < 90)); then echo "${s} s"
@@ -1197,9 +1204,7 @@ daemon_main() {
     d_health "$(d_port)" >/dev/null || die "The daemon does not answer on port $(d_port): bana daemon status"
     p=''
     [[ -z ${1:-} ]] && ! d_added || p="p=$prefix"
-    if [[ $os == Darwin ]]; then open "$(d_url "$(d_port)" "$p")"
-    elif command -v xdg-open >/dev/null && [[ -n ${DISPLAY:-}${WAYLAND_DISPLAY:-} ]]; then xdg-open "$(d_url "$(d_port)" "$p")"
-    else d_url "$(d_port)" "$p"; fi
+    d_browse "$(d_url "$(d_port)" "$p")" || d_url "$(d_port)" "$p"
     ;;
   poke)
     (($# <= 1)) || daemon_usage

@@ -284,6 +284,7 @@ bash "$bana" settings >"$T/out" 2>/dev/null
 check "settings: act.platform.*, built in and bana.conf's" has "$T/out" "act.platform.ubuntu-18.04 = skip no act image for 18.04"
 check "settings: with bana.conf's" has "$T/out" "act.platform.macos-14 = mac"
 check "settings: tart_name" has "$T/out" "tart_name = bana-tart"
+check "settings: release.readme (none declared)" has "$T/out" "release.readme = "
 check "settings: release.platforms (none declared)" has "$T/out" "release.platforms = "
 # shellcheck disable=SC2016 # act's backquotes
 skips=$(printf '%s\n' '[ci/win   ] 🚧  Skipping unsupported platform -- Try running with `-P windows-11-arm=...`' \
@@ -2415,6 +2416,7 @@ echo 409 >"$FAKE_STATE/queue-wid-queue.code"
 if bash "$bana" queue add nope >"$T/out" 2>&1; then r=0; else r=$?; fi
 check "queue add: refused, and why" has "$T/out" "wid: no branch or tag nope on acme/widget: push it first"
 check "queue add: refused is a failure" same "$r" 1
+echo >"$FAKE_STATE/queue-wid-queue.json"
 echo 404 >"$FAKE_STATE/queue-wid-queue.code"
 bash "$bana" queue add nope >"$T/out" 2>&1 || true
 check "queue add: a daemon from before this" has "$T/out" "The daemon runs an older bana, without this: bana daemon install"
@@ -2451,6 +2453,58 @@ check "queue clear PROJECT" has "$T/out" "two: 3 taken out of the queue"
 rm "$FAKE_STATE/queue-two-clear.json"
 bash "$bana" queue nope >"$T/out" 2>&1 || true
 check "queue: its usage" has "$T/out" "bana queue add [BRANCH] [TIER] [-p PROJECT]"
+
+# bana release: the daemon makes the release and its package; the page publishes it.
+r_plain() { sed 's/\x1b\[[0-9;]*m//g' "$T/out"; }
+echo '{"tag":"v0.2.0"}' >"$FAKE_STATE/queue-wid-next-version.json"
+bash "$bana" release >"$T/out" 2>&1 || true
+check "release: no version: says which comes next" has "$T/out" "Which version? The next one is v0.2.0: bana release v0.2.0"
+r_dir=$HOME/.bana/wid/daemon/builds/15/package/v0.2.0
+mkdir -p "$r_dir" && touch "$r_dir"/{CHANGELOG.md,README.md,SHA256SUMS,wid.zip}
+echo '{"build":15,"ref":"main","sha":"1a2b3c4d5e","tag":"v0.2.0","tier":"release"}' >"$FAKE_STATE/queue-wid-releases.json"
+printf '{"dir":"%s","package":true,"package_error":null,"seed_error":null,"state":"asking","tag":"v0.2.0"}\n' "$r_dir" >"$FAKE_STATE/queue-wid-v0.2.0.json"
+: >"$FAKE_LOG"
+bash "$bana" release v0.2.0 --no-open >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "release: asks the daemon for it, from the newest build that passed" has "$FAKE_LOG" \
+  "-X POST -H Content-Type: application/json --data {\"tag\":\"v0.2.0\"} http://127.0.0.1:8471/ci/v1/p/wid/releases"
+check "release: says its build, its package's files, and where to publish it" same "$(r_plain | sed 's/#.*token=[^&]*/#/')" \
+  "wid v0.2.0, from build #15 (main 1a2b3c4, release)
+$r_dir:
+  CHANGELOG.md
+  README.md
+  SHA256SUMS
+  wid.zip
+Read it, then publish it:
+  $(r_plain | tail -1 | sed 's/^ *//; s/#.*token=[^&]*/#/')"
+check "release: the page's link names the release" grep -qE '^  http://127\.0\.0\.1:8471/.*p=wid&release=v0\.2\.0' "$T/out"
+check "release: it publishes nothing" lacks "$FAKE_LOG" "publish"
+: >"$FAKE_LOG"
+FAKE_OS=Darwin bash "$bana" release v0.2.0 '#15' -p two >"$T/out" 2>&1 || true
+check "release: a build and a project" has "$FAKE_LOG" "--data {\"tag\":\"v0.2.0\",\"build\":15} http://127.0.0.1:8471/ci/v1/p/two/releases"
+FAKE_OS=Darwin bash "$bana" release v0.2.0 >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "release: opens its page" grep -qE '^open http://127\.0\.0\.1:8471/.*p=wid&release=v0\.2\.0$' "$FAKE_LOG"
+check "release: and says what to do there" has "$T/out" "Read it on the page, then Publish v0.2.0 there."
+echo '{"dir":"/x","package":false,"package_error":"release.readme: no \"GET.txt\" at 1a2b3c4","state":"asking"}' >"$FAKE_STATE/queue-wid-v0.2.0.json"
+bash "$bana" release v0.2.0 --no-open >"$T/out" 2>&1 || { cat "$T/out"; false; }
+check "release: a package that could not be made, and why" has "$T/out" 'No package yet: release.readme: no "GET.txt" at 1a2b3c4'
+echo '{"error":"no build of wid passed yet"}' >"$FAKE_STATE/queue-wid-releases.json"
+echo 409 >"$FAKE_STATE/queue-wid-releases.code"
+if bash "$bana" release v0.2.0 >"$T/out" 2>&1; then r=0; else r=$?; fi
+check "release: refused, and why" has "$T/out" "wid: no build of wid passed yet"
+check "release: refused is a failure" same "$r" 1
+echo '{"error":"no build 99"}' >"$FAKE_STATE/queue-wid-releases.json"
+echo 404 >"$FAKE_STATE/queue-wid-releases.code"
+bash "$bana" release v0.2.0 99 >"$T/out" 2>&1 || true
+check "release: a build the daemon does not have" has "$T/out" "wid: no build 99"
+echo >"$FAKE_STATE/queue-wid-releases.json"
+bash "$bana" release v0.2.0 >"$T/out" 2>&1 || true
+check "release: a daemon from before this" has "$T/out" "The daemon runs an older bana, without this: bana daemon install"
+bash "$bana" release 'v1 "x' >"$T/out" 2>&1 || true
+check "release: not a version" has "$T/out" 'Not a version: v1 "x'
+bash "$bana" release v0.2.0 15 16 >"$T/out" 2>&1 || true
+check "release: its usage" has "$T/out" "bana release VERSION [BUILD] [-p PROJECT] [--no-open]"
+rm -r "$FAKE_STATE"/queue-wid-releases.* "$FAKE_STATE"/queue-wid-v0.2.0.json "$FAKE_STATE"/queue-wid-next-version.json \
+  "$HOME/.bana/wid/daemon/builds/15"
 
 # bana pause and resume: a flag file, read again by the daemon (or when it starts).
 : >"$FAKE_LOG"
