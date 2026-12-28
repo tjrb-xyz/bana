@@ -844,9 +844,11 @@ EOF
 if [[ $docker_mode != 1 ]]; then
   # bana ci fetches a workflow's actions before its jobs use them, by act's dry run, which needs
   # a Docker that answers (bana asks for one). Here none does: act fetches this one in a step
-  # that does not run, and two jobs' first use of it is no race.
+  # that does not run, and two jobs' first use of it is no race. Without a token, as the
+  # daemon's act (daemon.token = none): act would ask the gh stand-in for one.
   printf 'on: workflow_dispatch\njobs:\n  fetch:\n    runs-on: wid-linux\n    steps:\n      - if: false\n        uses: actions/upload-artifact@v4\n' >"$T/fetch.yml"
-  act workflow_dispatch -W "$T/fetch.yml" -P wid-linux=-self-hosted --action-cache-path "$d/act-cache" \
+  act workflow_dispatch -W "$T/fetch.yml" -P wid-linux=-self-hosted -s GITHUB_TOKEN= \
+    --action-cache-path "$d/act-cache" \
     </dev/null >"$T/fetch.log" 2>&1 || cat "$T/fetch.log"
 fi
 g=$(push pass "packages")
