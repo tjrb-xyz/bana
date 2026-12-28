@@ -355,6 +355,27 @@ fails_with "riscv64: refuses" inst v1.0.0
 check "... saying there is no build" out "no build for riscv64"
 unset FAKE_OS FAKE_ARCH
 
+# gh's sign-in ran out, which gh auth token does not say: curl gets a public release (here a
+# curl that has GitHub's files).
+fresh
+mkdir -p "$T/ghcurl"
+cat >"$T/ghcurl/curl" <<'EOF2'
+#!/bin/sh
+echo "curl $*" >>"$FAKE_LOG"
+o='' prev=''
+for a in "$@"; do [ "$prev" != -o ] || o=$a; prev=$a; done
+case $a in
+https://github.com/tjrb-xyz/example/releases/download/*) cp "$FAKE_RELEASES/${a#https://github.com/tjrb-xyz/example/releases/download/}" "$o" ;;
+*) exit 22 ;;
+esac
+EOF2
+chmod +x "$T/ghcurl/curl"
+export FAKE_GH_EXPIRED=1
+check "gh's sign-in ran out: installs with curl" env PATH="$T/ghcurl:$PATH" "$SH" "$T/releases/v1.0.0/install.sh" --yes
+check "... the build it is" test "$("$b/exampled")" = "exampled v1.0.0 linux-x64"
+check "... after gh was tried" bash -c "grep -A1 '^gh release download' '$FAKE_LOG' | grep -q '^curl .*/v1.0.0/$(asset v1.0.0 linux-x64)'"
+unset FAKE_GH_EXPIRED
+
 # curl from a public repository's release (here: a local HTTPS server with its own CA).
 fresh
 FAKE_GH=0

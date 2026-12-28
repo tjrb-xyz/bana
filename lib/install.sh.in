@@ -99,9 +99,13 @@ pick() {
 download() { # ASSET DIR
   url=${INSTALL_URL:-https://github.com/$REPO/releases/download/$TAG} # INSTALL_URL: a mirror
   if [ -z "${INSTALL_URL:-}" ] && command -v gh >/dev/null 2>&1 && gh auth token >/dev/null 2>&1; then
-    # Private repositories too, with gh's own sign-in.
-    gh release download "$TAG" -R "$REPO" -p "$1" -D "$2" --clobber
-  elif command -v curl >/dev/null 2>&1; then
+    # Private repositories too, with gh's own sign-in. A public one needs none: when gh fails
+    # (its sign-in ran out, GitHub's API is busy), curl gets it.
+    if gh release download "$TAG" -R "$REPO" -p "$1" -D "$2" --clobber; then return 0; fi
+    command -v curl >/dev/null 2>&1 || return 1
+    echo "gh could not download $1: trying without it" >&2
+  fi
+  if command -v curl >/dev/null 2>&1; then
     curl -fL --proto '=https' --tlsv1.2 --progress-bar -o "$2/$1" "$url/$1" ||
       die "could not download $url/$1 (is $TAG published there? A private repository's files need gh: gh auth login)"
   else

@@ -107,8 +107,9 @@ function Get-Asset([string]$asset, [string]$dir) {
     & gh auth token *> $null
     if ($LASTEXITCODE -eq 0) {
       & gh release download $Tag -R $Repo -p $asset -D $dir --clobber
-      if ($LASTEXITCODE -ne 0) { Die "gh release download $Tag -R $Repo -p $asset failed" }
-      return
+      if ($LASTEXITCODE -eq 0) { return }
+      # A public repository needs no sign-in (gh's may have run out).
+      Write-Host "gh could not download ${asset}: trying without it"
     }
   }
   if ($OnWindows -and $PSVersionTable.PSVersion.Major -lt 6) {
