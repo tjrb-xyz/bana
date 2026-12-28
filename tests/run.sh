@@ -761,13 +761,13 @@ check "systemd: and its pid where root keeps it" has "$FAKE_STATE/ctr/bana-syste
 # sd_int: Ctrl-C for act in its container, through the pid file; asked before act started, act
 # does not start. (Here act is this bash's: started as sd_one starts it, in its own process
 # group, as without job control a background command ignores SIGINT.)
+rm -f "$FAKE_STATE/act.inner"
 FAKE_ACT_INT=1 FAKE_ACT_SLEEP_SYSD=30 sdx "$sd_up_here"'
   set -m
   (sd_act "$sd_name" "$sd_uid" workflow_dispatch -j sd) &
   p=$!
   set +m
-  for i in $(seq 100); do [[ ! -e $FAKE_STATE/act.inner.env ]] || break; sleep 0.05; done
-  sleep 0.3
+  for i in $(seq 200); do [[ ! -s $FAKE_STATE/act.inner ]] || break; sleep 0.05; done
   sd_live=$sd_name
   sd_int
   st=0; wait "$p" || st=$?; echo "st=$st"' >"$T/out" 2>&1
@@ -1338,7 +1338,7 @@ rm -f "$FAKE_STATE/act.inner" "$FAKE_STATE/act.inner.int"
 FAKE_ACT_INT_SYSD=2 FAKE_ACT_SLEEP_SYSD=30 FAKE_ACT_OUT=$(cat "$sdfx/first.jsonl") FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.jsonl") \
   BANA_PROJECT_ROOT=$src BANA_ACT_LOCKED=1 sdci --bg "${own_group[@]}" bash "$bana" ci quick --event event.json -- "${daemon_flags[@]}" >"$T/out" 2>"$T/err" &
 p=$!
-until_there "$FAKE_STATE/ctr/bana-systemd-other/act.pid"
+until_there "$FAKE_STATE/act.inner"
 kill -INT "$p"
 until_there "$FAKE_STATE/act.inner.int"
 kill -TERM "$p"
@@ -1369,7 +1369,7 @@ rm -rf "$ci" "$FAKE_STATE/act.inner" "$FAKE_STATE/act.inner.int" "$FAKE_STATE/do
 FAKE_LOCK_SEEN=$HOME/.bana/act.lock FAKE_ACT_INT_SYSD=1 FAKE_ACT_SLEEP_SYSD=30 FAKE_ACT_OUT=$(cat "$sdfx/first.txt") \
   FAKE_ACT_OUT_SYSD=$(cat "$sdfx/inner-sd.txt") sdci --bg "${own_group[@]}" bash "$bana" ci >"$T/out" 2>&1 &
 p=$!
-until_there "$FAKE_STATE/ctr/bana-systemd-wid/act.pid"
+until_there "$FAKE_STATE/act.inner"
 kill -INT -- "-$p"
 wait "$p" && st=0 || st=$?
 check "ci systemd: Ctrl-C reaches the container's act once" same "$(tr '\n' ' ' 2>/dev/null <"$FAKE_STATE/act.inner.int")" "int "
