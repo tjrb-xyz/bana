@@ -272,10 +272,15 @@ done
 say "$NAME $TAG is in $prefix/$TAG${linked:+; commands in $bin:$linked}"
 
 [ -z "${GITHUB_PATH:-}" ] || printf '%s\n' "$bin" >>"$GITHUB_PATH"
-case ":$PATH:" in
-*":$bin:"*) ;;
-*) say "Add $bin to your PATH, e.g. in ~/.zprofile or ~/.profile: export PATH=\"$bin:\$PATH\"" ;;
-esac
-
 run_hook post-install "$prefix/$TAG/$HOOK" "$prefix/$TAG" "$TAG" ||
   die "the post-install hook failed; $TAG is installed. Again: this installer with --force${from:+ --from $from}"
+
+# After the hook, which may have linked the commands somewhere on the PATH itself.
+on_path() {
+  case ":$PATH:" in *":$bin:"*) return 0 ;; esac
+  [ -n "$linked" ] || return 1
+  for c in $linked; do
+    [ "$(readlink "$(command -v "$c")" 2>/dev/null)" = "$bin/$c" ] || return 1
+  done
+}
+on_path || say "Add $bin to your PATH, e.g. in ~/.zprofile or ~/.profile: export PATH=\"$bin:\$PATH\""

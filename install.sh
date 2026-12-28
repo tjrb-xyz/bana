@@ -1,6 +1,7 @@
 #!/bin/sh
 # Installs bana for this user, from its releases: bana in ~/.local/share/bana, and `bana` on
-# the PATH in ~/.local/bin (the release's own install.sh, checked against its SHA256SUMS).
+# the PATH in ~/.local/bin (the release's own install.sh, checked against its SHA256SUMS),
+# linked in Homebrew's bin or /usr/local/bin too where it can be (lib/install-hook.sh).
 # Run it again to update; bana upgrade does the same.
 #
 #   curl -fsSL https://raw.githubusercontent.com/tjrb-xyz/bana/main/install.sh | sh
@@ -40,7 +41,9 @@ git_install() { # REF
   mkdir -p "$bin"
   ln -sf "$src/bin/bana" "$bin/bana"
   echo "bana $(git -C "$src" describe --always --tags) is $bin/bana"
-  case ":$PATH:" in *":$bin:"*) ;; *) echo "Add $bin to your PATH (e.g. in ~/.zshrc: export PATH=\$HOME/.local/bin:\$PATH)" ;; esac
+  # On a Mac's PATH too, as a release's install does it (an older REF's hook does nothing here).
+  [ ! -f "$src/lib/install-hook.sh" ] || INSTALL_BIN=$bin sh "$src/lib/install-hook.sh" post-install
+  case ":$PATH:" in *":$bin:"*) ;; *) [ "$(readlink "$(command -v bana)" 2>/dev/null)" = "$bin/bana" ] || echo "Add $bin to your PATH (e.g. in ~/.zshrc: export PATH=\$HOME/.local/bin:\$PATH)" ;; esac
   next
 }
 

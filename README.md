@@ -539,7 +539,9 @@ git -C tools/bana checkout <commit or tag>
 
 Or install it per machine: a release in `~/.local/share/bana`, `bana` on your PATH in `~/.local/bin`, and
 `bana upgrade` to update (it checks the release's install.sh against its SHA256SUMS, and moves the daemon first).
-With the daemon (`bana daemon install`), it updates itself:
+With the daemon (`bana daemon install`), it updates itself. A Mac's Terminal does not search `~/.local/bin`, so each
+install and update also links `bana` in `/opt/homebrew/bin`, else `/usr/local/bin`, when it can write there without
+sudo and no other `bana` is there (`BANA_LINK_DIRS` names other directories, empty for none; not with `--bin-dir`):
 
 ```sh
 curl -fsSL https://github.com/tjrb-xyz/bana/releases/latest/download/install.sh | sh
