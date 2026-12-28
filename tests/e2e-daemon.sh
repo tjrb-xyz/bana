@@ -851,7 +851,7 @@ label=quick-${g:0:10}
 pos=linux && [[ $os == Darwin ]] && pos=macos
 cpu=x64 && [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]] && cpu=arm64
 names() { find "$1" -mindepth 1 -maxdepth 1 2>/dev/null | sed 's|.*/||' | LC_ALL=C sort | tr '\n' ' '; }
-echo "   build #$id: $(state_of "$g"), files: $(names "$dist")"
+echo "   build #$id: $(state_of "$g") ($(builds_of "$g" | tail -n 1 | cut -d'|' -f5)), files: $(names "$dist")"
 check "files: the build passed" same "$(state_of "$g")" success
 check "files: its dist: both archives, the installer and SHA256SUMS" same "$(names "$dist")" \
   "SHA256SUMS demo-$pos-arm64.tar.gz demo-$pos-x64.tar.gz install.sh "
