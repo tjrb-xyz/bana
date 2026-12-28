@@ -2627,10 +2627,13 @@ FAKE_LOG='CTL/gh-mcp.log' FAKE_PRS='CTL/prs' exec 'STANDIN' \"$@\"
     }
 
     impl Buf {
+        /// The lines so far, without one serve still writes (it comes in
+        /// parts).
         fn lines(&self) -> Vec<Value> {
-            String::from_utf8_lossy(&self.0.lock().unwrap())
-                .lines()
-                .map(|l| serde_json::from_str(l).unwrap())
+            let b = self.0.lock().unwrap().clone();
+            b.split_inclusive(|c| *c == b'\n')
+                .filter_map(|l| l.strip_suffix(b"\n"))
+                .map(|l| serde_json::from_slice(l).unwrap())
                 .collect()
         }
     }

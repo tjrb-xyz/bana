@@ -762,13 +762,13 @@ check "systemd: and its pid where root keeps it" has "$FAKE_STATE/ctr/bana-syste
 # sd_int: Ctrl-C for act in its container, through the pid file; asked before act started, act
 # does not start. (Here act is this bash's: started as sd_one starts it, in its own process
 # group, as without job control a background command ignores SIGINT.)
+rm -f "$FAKE_STATE/act.inner"
 FAKE_ACT_INT=1 FAKE_ACT_SLEEP_SYSD=30 sdx "$sd_up_here"'
   set -m
   (sd_act "$sd_name" "$sd_uid" workflow_dispatch -j sd) &
   p=$!
   set +m
-  for i in $(seq 100); do [[ ! -e $FAKE_STATE/act.inner.env ]] || break; sleep 0.05; done
-  sleep 0.3
+  for i in $(seq 200); do [[ ! -s $FAKE_STATE/act.inner ]] || break; sleep 0.05; done
   sd_live=$sd_name
   sd_int
   st=0; wait "$p" || st=$?; echo "st=$st"' >"$T/out" 2>&1
