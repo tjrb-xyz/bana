@@ -99,6 +99,9 @@ until_ok() { # SECONDS WHAT COMMAND...
 export RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup} CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}
 export HOME=$T/home FAKE_LOG=$T/gh.log FAKE_STATE=$T/state FAKE_RELEASE_STORE=$T/releases
 mkdir -p "$HOME" "$FAKE_STATE" "$FAKE_RELEASE_STORE" "$T/bin"
+# The daemon does not ask GitHub for a newer bana: this tree's version is behind the newest
+# release once one is out, and bana list says so.
+export BANA_RELEASES=off
 : >"$FAKE_LOG"
 # Only this world's git config: no signing, no rewrites from the machine's.
 unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GITHUB_TOKEN GH_TOKEN BANA_HOME BANA_PROJECT_ROOT BANA_BUILD
