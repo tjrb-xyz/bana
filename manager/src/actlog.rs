@@ -1127,8 +1127,19 @@ pub struct QueuedView {
     pub waiting: Option<String>,
 }
 
-/// The menu bar's icon: a brick, as the status item's title (no image).
+/// The menu bar's icon in words: what a title starts with. The menu bar shows
+/// bana's own icon in its place ([`after_brick`]), this when it cannot.
 pub const BRICK: &str = "🧱";
+
+/// The menu bar's icon, 36x36 RGBA pixels (18 points on a Retina screen):
+/// `icon.svg`, scaled down.
+pub const ICON: &[u8] = include_bytes!("icon-36.rgba");
+pub const ICON_SIDE: u32 = 36;
+
+/// A title without its brick, for beside the icon: `4m +2`, or nothing.
+pub fn after_brick(title: &str) -> &str {
+    title.strip_prefix(BRICK).unwrap_or(title).trim_start()
+}
 
 /// The menu bar's title, tooltip and menu: the machine's line, then one
 /// submenu per project.
@@ -1857,6 +1868,19 @@ mod tests {
                 ],
             },
         ]
+    }
+
+    #[test]
+    fn beside_the_icon_a_title_has_no_brick() {
+        assert_eq!(after_brick(BRICK), "");
+        assert_eq!(after_brick(&format!("{BRICK} app 4m +2")), "app 4m +2");
+        assert_eq!(after_brick("bana"), "bana");
+        assert_eq!(ICON.len(), (ICON_SIDE * ICON_SIDE * 4) as usize);
+        let green = |p: &&[u8]| p[3] > 200 && p[1] > 150 && p[0] < 40;
+        assert!(
+            ICON.chunks(4).filter(green).count() > 20,
+            "the mark is on it"
+        );
     }
 
     #[test]

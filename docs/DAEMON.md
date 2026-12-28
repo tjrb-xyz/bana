@@ -113,9 +113,10 @@ yet.
 
 ## The menu bar
 
-🧱, then what the daemon is doing. With more than one project, the title names the project it is about: the
-one building (`🧱 wid 4m +3`, every project's queue counted), else the one that most needs you (a release to
-publish, then one that cannot start, a failure, a wait, a pause), else `🧱 +3` for what is queued.
+bana's icon (a brick wall with the tjrb.xyz mark, written 🧱 here), then what the daemon is doing. With more
+than one project, the title names the project it is about: the one building (`🧱 wid 4m +3`, every project's
+queue counted), else the one that most needs you (a release to publish, then one that cannot start, a failure,
+a wait, a pause), else `🧱 +3` for what is queued.
 
 | Title | |
 |---|---|

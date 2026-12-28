@@ -489,11 +489,22 @@ async fn page() -> Response {
         .into_response()
 }
 
+/// bana's icon, for the page and its tab: a brick wall with the tjrb.xyz mark.
+async fn icon() -> impl IntoResponse {
+    (
+        [(header::CONTENT_TYPE, "image/svg+xml")],
+        include_str!("icon.svg"),
+    )
+}
+
 /// The page at `/`, the API at `/ci/v1`, behind the guard.
 pub fn router(m: Arc<Manager>, access: Arc<Access>) -> Router {
     let api = pool_routes(m).merge(health("ci", 1));
     guarded(
-        Router::new().route("/", get(page)).nest("/ci/v1", api),
+        Router::new()
+            .route("/", get(page))
+            .route("/icon.svg", get(icon))
+            .nest("/ci/v1", api),
         access,
     )
 }
@@ -509,7 +520,10 @@ pub fn daemon_router(r: Arc<Registry>, access: Arc<Access>) -> Router {
         .route("/p/{prefix}/{*rest}", any(forward))
         .with_state(r);
     guarded(
-        Router::new().route("/", get(page)).nest("/ci/v1", api),
+        Router::new()
+            .route("/", get(page))
+            .route("/icon.svg", get(icon))
+            .nest("/ci/v1", api),
         access,
     )
 }
@@ -1390,6 +1404,11 @@ mod tests {
     #[test]
     fn the_page_asks_and_links_the_project_it_shows() {
         let page = include_str!("page.html");
+        assert_eq!(
+            page.matches("/icon.svg").count(),
+            2,
+            "the tab's and the logo"
+        );
         let script = &page[page.find("<script>").unwrap()..];
         assert!(script.contains(r#""/ci/v1/p/" + encodeURIComponent(project)"#));
         assert!(script.contains(r#"get("p")"#));

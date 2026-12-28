@@ -1,5 +1,7 @@
 # bana
 
+<img src="docs/icon.svg" alt="bana's icon, with the tjrb.xyz mark on it" height="48"> <a href="https://tjrb.xyz">tjrb.xyz</a>
+
 bana runs a project's GitHub Actions workflow on your own machines, for CI that is too long, too big or too
 hardware-bound for GitHub's runners. It is small on purpose, and it works in three ways:
 
@@ -64,7 +66,7 @@ and a hook of your own by that name is left alone.
 mbp`. A nightly run by hand posts `bana nightly` instead. The *Details* link opens the build on the daemon's
 page, at `http://127.0.0.1:8470/`, so it works only on the machine that ran it.
 
-**In the menu bar**, 🧱 alone is idle; `🧱 4m +2` is building for 4 minutes with 2 queued; `🧱 !` means the
+**In the menu bar**, bana's icon (🧱 here) alone is idle; `🧱 4m +2` is building for 4 minutes with 2 queued; `🧱 !` means the
 last build failed; `🧱 paused`, `🧱 no Docker` (start OrbStack), `🧱 busy` (waiting for your `bana ci`) and
 `🧱 !gh` (statuses not posted) say why builds wait; `🧱 v0.1.0?` asks whether to publish a release. With more
 than one project the title names the one it is about (`🧱 wid 4m +2`). A left click opens the page; a right

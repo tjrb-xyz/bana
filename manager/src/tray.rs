@@ -1,7 +1,8 @@
 //! The menu bar (macOS): 🧱, then what the daemon does (`🧱 4m +2`,
-//! `🧱 paused`, `🧱 app 4m +2` with more than one project), as the status
-//! item's title, with no image. The words come from [`actlog::tray_view`],
-//! tested on Linux; this file only shows them.
+//! `🧱 paused`, `🧱 app 4m +2` with more than one project). The brick is
+//! bana's icon ([`actlog::ICON`]), the words the status item's title; without
+//! the icon the title starts with 🧱 itself. The words come from
+//! [`actlog::tray_view`], tested on Linux; this file only shows them.
 //!
 //! - left click: opens the page on the running build (else the first
 //!   project's latest);
@@ -28,7 +29,9 @@
 //! while the daemon runs on tokio's threads. A task forwards the projects'
 //! changes to the event loop; a 60 s tick keeps the elapsed time current.
 
-use crate::actlog::{cut, menu_action, menu_id, tray_view, ProjectView, Summary, BRICK};
+use crate::actlog::{
+    after_brick, cut, menu_action, menu_id, tray_view, ProjectView, Summary, BRICK, ICON, ICON_SIDE,
+};
 use crate::registry::Registry;
 use crate::upgrade;
 use std::collections::BTreeMap;
@@ -42,7 +45,7 @@ use tokio::sync::Notify;
 use tray_icon::menu::{
     CheckMenuItem, IsMenuItem, Menu, MenuEvent, MenuItem, PredefinedMenuItem, Submenu,
 };
-use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const TICK: Duration = Duration::from_secs(60);
 /// Where the projects' submenus start in the menu: after the machine's
@@ -198,6 +201,22 @@ impl ShownProject {
     }
 }
 
+/// bana's icon for the status item. Without it the titles keep their 🧱.
+fn icon() -> Option<Icon> {
+    match Icon::from_rgba(ICON.to_vec(), ICON_SIDE, ICON_SIDE) {
+        Ok(i) => Some(i),
+        Err(e) => {
+            eprintln!("bana-manager: the menu bar's icon: {e}");
+            None
+        }
+    }
+}
+
+/// `title` beside the icon, or with its 🧱 when there is no icon.
+fn set_title(tray: &TrayIcon, has_icon: bool, title: &str) {
+    tray.set_title(Some(if has_icon { after_brick(title) } else { title }));
+}
+
 /// What the menu bar knows of the daemon.
 struct Shown {
     registry: Arc<Registry>,
@@ -230,7 +249,7 @@ fn menu() -> (Menu, Items) {
 /// The projects' summaries last published, into the title, the tooltip and
 /// the menu. (Not `Daemon::summary`: that publishes, and would wake us
 /// again.)
-fn show(tray: &TrayIcon, it: &Items, s: &mut Shown) {
+fn show(tray: &TrayIcon, has_icon: bool, it: &Items, s: &mut Shown) {
     let all: Vec<Summary> = s
         .registry
         .daemons()
@@ -238,7 +257,7 @@ fn show(tray: &TrayIcon, it: &Items, s: &mut Shown) {
         .map(|(_, d)| d.published())
         .collect();
     let v = tray_view(&all, &s.registry.errors()).with_latest(s.registry.latest().as_deref());
-    tray.set_title(Some(&v.title));
+    set_title(tray, has_icon, &v.title);
     let _ = tray.set_tooltip(Some(&v.tooltip));
     it.status.set_text(&v.status_line);
     it.open.set_enabled(true);
@@ -401,6 +420,7 @@ pub fn run(quit: Arc<Notify>, start: impl FnOnce(Tray)) -> ! {
     start(Tray(proxy));
 
     let mut tray: Option<TrayIcon> = None;
+    let mut has_icon = false;
     let mut items: Option<Items> = None;
     let mut shown: Option<Shown> = None;
     let mut tick = Instant::now() + TICK;
@@ -409,15 +429,17 @@ pub fn run(quit: Arc<Notify>, start: impl FnOnce(Tray)) -> ! {
             // The status item is made once the loop runs (macOS requires it).
             Event::NewEvents(StartCause::Init) => {
                 let (m, it) = menu();
-                tray = Some(
-                    TrayIconBuilder::new()
-                        .with_menu(Box::new(m))
-                        .with_title(format!("{BRICK} …"))
-                        .with_tooltip("bana: starting")
-                        .with_menu_on_left_click(false)
-                        .build()
-                        .expect("tray icon"),
-                );
+                let mut b = TrayIconBuilder::new()
+                    .with_menu(Box::new(m))
+                    .with_tooltip("bana: starting")
+                    .with_menu_on_left_click(false);
+                if let Some(i) = icon() {
+                    has_icon = true;
+                    b = b.with_icon(i);
+                }
+                let t = b.build().expect("tray icon");
+                set_title(&t, has_icon, &format!("{BRICK} …"));
+                tray = Some(t);
                 items = Some(it);
                 false
             }
@@ -460,7 +482,7 @@ pub fn run(quit: Arc<Notify>, start: impl FnOnce(Tray)) -> ! {
                     quit.notify_one();
                     it.status.set_text("bana: stopping");
                     if let Some(t) = &tray {
-                        t.set_title(Some(format!("{BRICK} stopping")));
+                        set_title(t, has_icon, &format!("{BRICK} stopping"));
                     }
                     it.open.set_enabled(false);
                     it.quit.set_enabled(false);
@@ -485,7 +507,7 @@ pub fn run(quit: Arc<Notify>, start: impl FnOnce(Tray)) -> ! {
             _ => false,
         };
         if let (true, Some(t), Some(it), Some(s)) = (changed, &tray, &items, &mut shown) {
-            show(t, it, s);
+            show(t, has_icon, it, s);
         }
         *flow = ControlFlow::WaitUntil(tick);
     });
