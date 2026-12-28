@@ -245,12 +245,14 @@ jobs:
           set -euo pipefail
           bin=manager/target/debug/bana-manager
           post() { "$bin" post-status --repo "$GITHUB_REPOSITORY" --sha "$SHA" --context bana-selftest "$@"; }
+          # This run's own newest status: a pull request's runs post to the same commit at once.
+          me="(run $GITHUB_RUN_ID.$GITHUB_RUN_ATTEMPT)"
           back() {
-            gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/status" \
-              --jq '.statuses[] | select(.context == "bana-selftest") | "\(.state) \(.target_url // "none")"'
+            gh api "repos/$GITHUB_REPOSITORY/commits/$SHA/statuses?per_page=100" \
+              --jq "[.[] | select(.context == \"bana-selftest\" and (.description | endswith(\"$me\")))][0] | \"\(.state) \(.target_url // \"none\")\""
           }
           url="http://127.0.0.1:8470/#build=1&job=selftest"
-          if post --state pending --description "bana's self-test: a loopback link" --target-url "$url" 2>"$RUNNER_TEMP/err"; then
+          if post --state pending --description "bana's self-test: a loopback link $me" --target-url "$url" 2>"$RUNNER_TEMP/err"; then
             got=$(back)
             echo "read back: $got"
             if [ "$got" = "pending $url" ]; then verdict="GitHub accepts a loopback target_url"
@@ -262,7 +264,7 @@ jobs:
           fi
           echo "$verdict"
           echo "$verdict" >>"$GITHUB_STEP_SUMMARY"
-          post --state success --description "bana's self-test: no link"
+          post --state success --description "bana's self-test: no link $me"
           got=$(back)
           echo "read back: $got"
           test "$got" = "success none"
