@@ -105,6 +105,8 @@ mkdir -p "$HOME" "$FAKE_STATE" "$FAKE_RELEASE_STORE" "$T/bin"
 # Only this world's git config: no signing, no rewrites from the machine's.
 unset GIT_CONFIG_COUNT GIT_CONFIG_PARAMETERS GITHUB_TOKEN GH_TOKEN BANA_HOME BANA_PROJECT_ROOT BANA_BUILD
 export GIT_CONFIG_NOSYSTEM=1
+# Not bana's own releases on GitHub: a newer one adds its line to bana list and status.
+export BANA_RELEASES=off
 git init -q --bare "$T/origin.git"
 cat >"$HOME/.gitconfig" <<EOF
 [user]
