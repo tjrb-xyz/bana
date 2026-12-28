@@ -472,6 +472,27 @@ pub fn version_cmp(a: &str, b: &str) -> Ordering {
     }
 }
 
+/// The version to offer after `tags`: the highest one's next minor version
+/// (`v0.1.3`: `v0.2.0`), the final of a prerelease (`v0.2.0-rc1`: `v0.2.0`),
+/// or `v0.1.0` for the first. It keeps the highest's `v`, or its absence.
+pub fn next_version<'a>(tags: impl Iterator<Item = &'a str>) -> String {
+    let highest = tags
+        .filter_map(|t| version(t).filter(|v| v.numbers.len() > 1).map(|v| (t, v)))
+        .max_by(|a, b| version_cmp(a.0, b.0));
+    let Some((tag, v)) = highest else {
+        return "v0.1.0".into();
+    };
+    let mut n = v.numbers;
+    n.resize(n.len().max(3), 0);
+    if v.pre.is_empty() {
+        n[1] += 1;
+        n[2..].fill(0);
+    }
+    let n: Vec<String> = n.iter().map(u64::to_string).collect();
+    let v = if tag.starts_with('v') { "v" } else { "" };
+    format!("{v}{}", n.join("."))
+}
+
 /// A version's part: digits only.
 fn number_part(p: &str) -> Option<u64> {
     (!p.is_empty() && p.len() <= 18 && p.bytes().all(|c| c.is_ascii_digit()))
@@ -486,6 +507,20 @@ mod tests {
     use std::process::Command;
 
     const GH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/stand-ins/gh");
+
+    #[test]
+    fn the_version_to_offer() {
+        for (tags, next) in [
+            (&[][..], "v0.1.0"),
+            (&["nightly", "v2"], "v0.1.0"),
+            (&["v0.1.0", "v0.1.3", "nightly"], "v0.2.0"),
+            (&["v0.9.0", "v0.10.2"], "v0.11.0"),
+            (&["v0.1.0", "v0.2.0-rc1"], "v0.2.0"),
+            (&["1.4"], "1.5.0"),
+        ] {
+            assert_eq!(next_version(tags.iter().copied()), next, "{tags:?}");
+        }
+    }
 
     fn git(cwd: &Path, args: &[&str]) -> String {
         let o = Command::new("git")

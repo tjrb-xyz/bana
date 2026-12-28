@@ -18,6 +18,7 @@ pub mod fix;
 pub mod guard;
 pub mod mcp;
 pub mod notes;
+pub mod package;
 pub mod registry;
 pub mod release;
 pub mod report;
