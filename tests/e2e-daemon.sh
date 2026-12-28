@@ -854,6 +854,8 @@ names() { find "$1" -mindepth 1 -maxdepth 1 2>/dev/null | sed 's|.*/||' | LC_ALL
 echo "   build #$id: $(state_of "$g") ($(builds_of "$g" | tail -n 1 | cut -d'|' -f5)), files: $(names "$dist")"
 [[ $(state_of "$g") == success ]] || tail -n 40 "$d/builds/$id/report.md"
 check "files: the build passed" same "$(state_of "$g")" success
+check "files: no checkout brings back the .gitignore of the action both jobs use" same \
+  "$(git -C "$d/act-cache/actions-upload-artifact@v4" ls-files -v .gitignore)" "S .gitignore"
 check "files: its dist: both archives, the installer and SHA256SUMS" same "$(names "$dist")" \
   "SHA256SUMS demo-$pos-arm64.tar.gz demo-$pos-x64.tar.gz install.sh "
 check "files: SHA256SUMS holds for them" bash -c "cd '$dist' && sha256sum -c --quiet SHA256SUMS"
