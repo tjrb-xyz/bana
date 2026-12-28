@@ -24,6 +24,7 @@ for c in gh uname sysctl getconf sudo killall xattr chown; do ln -s "$here/stand
 printf '#!/bin/sh\nif command -v setsid >/dev/null; then exec setsid "$@"; fi\nexec "$@"\n' >"$T/path/nosid"
 chmod +x "$T/path/nosid"
 export PATH=$T/path:$PATH FAKE_RELEASES=$T/releases
+export BANA_LINK_DIRS='' # never this machine's own /usr/local/bin
 render_bash=${BASH_UNDER_TEST:-bash}
 # shellcheck disable=SC2016 # that bash's
 echo "shell under test: $SH; bana installer on $("$render_bash" -c 'echo $BASH_VERSION'); awk: $(awk --version 2>&1 | head -1)"
@@ -402,7 +403,31 @@ check "... bana is the release's" test "$(readlink "$b/bana")" = "$HOME/.local/s
 check "... the old link is in ~/.bana/.upgrade-from" test "$(cat "$HOME/.bana/.upgrade-from")" = "$HOME/.bana/src/bin/bana"
 check "... uninstall" x "$T/bana/install.sh" --uninstall --yes
 check "... ~/.bana stays" test -f "$HOME/.bana/src/bin/bana" -a ! -e "$HOME/.local/share/bana" -a ! -e "$b/bana"
-rm -rf "$T/bana" "$T/bana-manager"
+# A Mac's Terminal has Homebrew's bin on its PATH, not ~/.local/bin: the hook links bana there too.
+g=$T/global
+mkdir -p "$g" "$T/global2"
+export BANA_LINK_DIRS="$T/none $g $T/global2"
+bi() { PATH=$g:$PATH x "$T/bana/install.sh" --from "$T/bana" --yes "$@"; }
+check "bana's hook: installs" bi
+check "... linked in the first directory there is" test "$(readlink "$g/bana")" = "$b/bana" -a ! -e "$T/global2/bana"
+check "... it runs from there" test "$(PATH=$g:$PATH bana version)" = "bana $V (release v$V)"
+check "... and says so, with no PATH hint" bash -c "grep -qF 'bana is linked in $g too' '$T/out' && ! grep -q 'to your PATH' '$T/out'"
+check "... again (an update): nothing to say" bi --force
+check "... the link stays" bash -c "test \"\$(readlink '$g/bana')\" = '$b/bana' && ! grep -qF '$g' '$T/out'"
+rm "$g/bana"
+check "... an update adds it where it is missing" bi --force
+check "... there" test "$(readlink "$g/bana")" = "$b/bana"
+check "... uninstall removes it" bash -c "'$SH' '$T/bana/install.sh' --uninstall --yes >'$T/out' 2>&1 && test ! -L '$g/bana' -a ! -e '$b/bana'"
+echo mine >"$g/bana"
+check "... over another bana: installs" bi
+check "... which stays, and it says so" bash -c "test \"\$(cat '$g/bana')\" = mine && grep -qF '$g/bana is not this bana' '$T/out'"
+check "... with the PATH hint" out "Add $b to your PATH"
+x "$T/bana/install.sh" --uninstall --yes
+check "... and uninstall leaves it" test "$(cat "$g/bana")" = mine
+rm "$g/bana"
+check "... --bin-dir: installs" bi --bin-dir "$T/home/bin2"
+check "... no link elsewhere" test ! -e "$g/bana" -a ! -L "$g/bana" -a -L "$T/home/bin2/bana"
+rm -rf "$T/bana" "$T/bana-manager" "$g" "$T/global2"
 
 echo "$((n - fails)) of $n passed ($SH)"
 ((fails == 0))

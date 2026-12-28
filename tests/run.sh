@@ -19,6 +19,7 @@ mkdir -p "$T/path"
 ln -s "${BASH_UNDER_TEST:-$(command -v bash)}" "$T/path/bash"
 [[ -z ${AWK:-} ]] || ln -s "$(command -v "$AWK")" "$T/path/awk"
 export PATH=$T/path:$here/stand-ins:$PATH
+export BANA_LINK_DIRS='' # never this machine's own /usr/local/bin
 echo "bash: $(bash -c 'echo $BASH_VERSION'), awk: $(awk --version 2>&1 | head -1)"
 real_home=$HOME # each test's world has a HOME of its own; cargo's registry is in this one
 
@@ -3407,7 +3408,13 @@ check "root-install: --git asks no release" lacks "$FAKE_LOG" "releases.test"
 ln -sfn "$p/current/bin/bana" "$b/bana"
 root_install main && st=0 || st=$?
 check "root-install: install.sh main, as before" bash -c "test $st = 0 && test \"\$(readlink '$b/bana')\" = '$s/bin/bana'"
-rm -rf "$s"
+# A Terminal without ~/.local/bin on its PATH: bana is linked in a directory that is.
+g=$T/w/global
+rm -f "$b/bana" && mkdir -p "$g"
+BANA_LINK_DIRS="$T/w/none $g" PATH=$g:$PATH root_install --git main && st=0 || st=$?
+check "root-install: --git links bana on the PATH too" same "$st $(readlink "$g/bana")" "0 $b/bana"
+check "root-install: and gives no PATH hint" lacks "$T/out" "to your PATH"
+rm -rf "$s" "$g"
 touch "$FAKE_RELEASES/down"
 root_install && st=0 || st=$?
 check "root-install: offline fails, with no git fallback" bash -c "test $st = 1 && grep -qF 'could not ask' '$T/out' && test ! -e '$s'"
