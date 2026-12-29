@@ -112,6 +112,9 @@ label `bana` on an open pull request (`bana:nightly` for another tier). The daem
 fetch and takes the label off. Claude Code in the checkout has the tools `ci_queue` and `queue_build`. More in
 [docs/DAEMON.md](docs/DAEMON.md#the-queue).
 
+A branch that needs another first says so in the project's `BRANCH-DEP.md`, and its build waits until that one passed
+or is merged ([how](docs/DAEMON.md#branches-that-depend-on-others)).
+
 The daemon and `bana ci` share a lock: while the daemon builds, `bana ci` stops with *act is busy here*, and
 while your `bana ci` runs, the daemon's builds wait.
 

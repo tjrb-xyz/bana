@@ -256,6 +256,36 @@ branches `daemon.branches` takes, never a tag. A push needs neither, since it qu
 **An issue for Claude.** With `issue.label = claude`, an issue you open and label is work for Claude Code on this
 machine, and a draft pull request comes back: [docs/ISSUES.md](ISSUES.md).
 
+### Branches that depend on others
+
+A project can say which branch needs which others first, in `BRANCH-DEP.md` at the root of its repository
+([bana's own](../BRANCH-DEP.md)):
+
+```
+| Branch | Depends on | Notes |
+|---|---|---|
+| `feature/page` | `feature/api`, `feature/login` | uses the new endpoint |
+```
+
+`feature/page`'s build then waits until the newest commit of each branch it depends on passed at the tier its
+pushes run. Other builds pass it meanwhile. The queue says what it waits for:
+
+| STATE | |
+|---|---|
+| `after its dependency feature/api` | that build waits or runs |
+| `its dependency feature/api failed` | push a fix there, or *Re-run* it |
+| `its dependency feature/api was not built` | it was cancelled, or pushed before bana: `bana queue add feature/api` |
+
+A branch that is merged into the default branch, deleted or not on GitHub holds nothing (so check the spelling), nor
+does one whose pushes do not build (`daemon.branches`, a skip marker). Branches that depend on each other in a
+circle do not wait for each other. *Run now*, *Re-run*, a fix's rounds and tags never wait; a push, `bana queue add`
+and a label do.
+
+The daemon reads the file at each fetch that brings something new, from two places: the default branch, whose rows
+count for every branch, and each branch's own copy, where only the row of that branch counts. So the row can come
+with the branch that needs it, and a branch can hold back no build but its own. The default branch's row wins, and
+`none` under *Depends on* there lets the branch build. A project without the file builds as before.
+
 ## One build at a time
 
 The daemon runs one build at a time on the machine, whatever its project, and act runs a build's jobs in
@@ -712,7 +742,7 @@ On loopback, behind the token in `~/.bana/manager-token` but for the health:
 | `GET /ci/v1/health` | `{daemon, global: true, port, machine, projects}` |
 | `GET /ci/v1/projects` | a line a project: `{prefix, repo, checkout, paused, error, queue, running, last}` |
 | `POST /ci/v1/projects` | read the projects' settings again (`bana add`, `remove`, `pause` and `resume` send it): start the new ones, start the changed ones again, drop the removed ones; the same answer |
-| `GET /ci/v1/queue` | the machine's queue in the order it runs, a line a build: `{prefix, id, ref, sha, tier, trigger, asked, job, queued_at, state, waiting}`; `state` is `running`, `queued` or `held` (paused) |
+| `GET /ci/v1/queue` | the machine's queue in the order it runs, a line a build: `{prefix, id, ref, sha, tier, trigger, asked, job, queued_at, state, waiting}`; `state` is `running`, `queued` or `held` (paused, or a branch it depends on has not passed: `waiting` says which) |
 | `POST /ci/v1/p/<prefix>/queue` | `{ref, tier?}`: fetches, then queues that branch at the back: `{build, ref, sha, tier, already, paused}`; 409 with the reason when it cannot |
 | `/ci/v1/p/<prefix>/pending` | `GET`: the branches nobody built, a line each, `{ref, sha, tier, at}`; `POST`: queues them, each with its `build` |
 | `/ci/v1/p/<prefix>/…` | the project's routes: `local`, `builds…`, `fixes…`, `releases…`, `daemon` (`{paused}`), `daemon/poll`, `queue/clear`, and the runner pool's. 404 for a project not added, 503 for one the daemon cannot start |
