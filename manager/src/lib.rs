@@ -14,6 +14,7 @@
 pub mod actlog;
 pub mod artifacts;
 pub mod daemon;
+pub mod deps;
 pub mod fix;
 pub mod guard;
 pub mod issue;

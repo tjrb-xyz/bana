@@ -1126,7 +1126,8 @@ pub struct QueuedView {
     pub job: Option<String>,
     pub queued_at: i64,
     /// Why it waits, when not just for the running build: `paused`,
-    /// `waiting for Docker`, `waiting for your bana ci`.
+    /// `waiting for Docker`, `waiting for your bana ci`, `after its
+    /// dependency feature/a`.
     pub waiting: Option<String>,
 }
 

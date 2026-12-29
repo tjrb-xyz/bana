@@ -145,6 +145,7 @@
 use crate::actlog::{
     self, Build, BuildState, BuildView, Event, Report, Status, StatusState, Summary, Watcher,
 };
+use crate::deps;
 use crate::fix;
 use crate::notes;
 use crate::package::{self, Package};
@@ -1089,6 +1090,11 @@ struct Inner {
     waiting: Option<String>,
     /// The last [`Posting::seq`] handed out.
     seq: u64,
+    /// Each branch with the branches its builds wait for, as BRANCH-DEP.md
+    /// says ([`Shared::read_deps`]): neither merged nor deleted ones.
+    deps: deps::Table,
+    /// The branches' own copies of that file, by head.
+    dep_files: BTreeMap<String, deps::Table>,
     /// Fetches done, and whether one runs now ([`Daemon::fetch`]).
     polls: u64,
     polling: bool,
@@ -1262,6 +1268,8 @@ impl Daemon {
                 },
                 waiting: None,
                 seq,
+                deps: deps::Table::new(),
+                dep_files: BTreeMap::new(),
                 polls: 0,
                 polling: false,
                 stopping: false,
@@ -1284,6 +1292,8 @@ impl Daemon {
             tasks: Mutex::new(Vec::new()),
             claimed: Mutex::new(Some(claimed)),
         });
+        let heads = shared.lock().state.heads.clone();
+        shared.read_deps(&heads).await;
         shared.recover().await;
         shared.recover_issues().await;
         {
@@ -1674,9 +1684,9 @@ impl Daemon {
         Ok(out)
     }
 
-    /// The queued builds in the order they run, each with whether the
-    /// project's pause holds it.
-    pub fn line(&self) -> Vec<(Request, bool)> {
+    /// The queued builds in the order they run, each with what holds it: the
+    /// project's pause, or a branch it depends on.
+    pub fn line(&self) -> Vec<(Request, Option<String>)> {
         let inner = self.0.lock();
         inner
             .state
@@ -1684,7 +1694,7 @@ impl Daemon {
             .iter()
             .filter_map(|id| inner.records.get(id))
             .map(|r| {
-                let held = inner.state.paused && r.request.is_held_by_pause();
+                let held = self.0.held(&inner, &r.request);
                 (r.request.clone(), held)
             })
             .collect()
@@ -1698,7 +1708,7 @@ impl Daemon {
     /// The place of the build that would start next ([`Request::place`]).
     pub fn next_place(&self) -> Option<(u8, i64)> {
         let inner = self.0.lock();
-        let id = next_up(&inner)?;
+        let id = self.0.next_up(&inner)?;
         inner.records.get(&id).map(|r| r.request.place())
     }
 
@@ -2508,7 +2518,7 @@ impl Daemon {
     /// <prefix> #N`): a queue here that could start says it waits for it.
     pub(crate) fn hold_for(&self, why: &str) {
         let mut inner = self.0.lock();
-        if inner.running.is_none() && next_up(&inner).is_some() {
+        if inner.running.is_none() && self.0.next_up(&inner).is_some() {
             inner.waiting = Some(why.to_string());
             self.0.publish(&inner);
         }
@@ -2710,7 +2720,10 @@ impl Shared {
                 .queue
                 .iter()
                 .filter_map(|id| inner.records.get(id))
-                .map(|r| r.request.view(waiting.clone()))
+                .map(|r| {
+                    let held = self.held(inner, &r.request);
+                    r.request.view(held.or(waiting.clone()))
+                })
                 .collect(),
             // A fix's rounds show on its card, not as the project's last build;
             // a one-job build says nothing of the whole workflow.
@@ -4228,6 +4241,10 @@ impl Shared {
             }
         };
         let now_heads = watch::parse_refs(&listing);
+        // Before the new heads queue: a build never starts ahead of its dependencies.
+        if self.lock().state.heads != now_heads {
+            self.read_deps(&now_heads).await;
+        }
         let (saved, changes) = {
             let mut inner = self.lock();
             inner.watcher.fetched_at = Some(now());
@@ -4384,6 +4401,139 @@ impl Shared {
         }
     }
 
+    /// The queued build to start next: the first that nothing holds.
+    fn next_up(&self, inner: &Inner) -> Option<u64> {
+        inner.state.queue.iter().copied().find(|id| {
+            inner
+                .records
+                .get(id)
+                .is_some_and(|r| self.held(inner, &r.request).is_none())
+        })
+    }
+
+    /// Why a queued build may not start whatever else is free: the owner
+    /// paused automatic builds, or its branch depends on one that has not
+    /// passed. Neither holds what was asked to run now, nor a fix's round.
+    fn held(&self, inner: &Inner, r: &Request) -> Option<String> {
+        if !r.is_held_by_pause() {
+            return None;
+        }
+        if inner.state.paused {
+            return Some(PAUSED.into());
+        }
+        let branch = r.git_ref.strip_prefix("refs/heads/")?;
+        let deps = inner.deps.get(branch)?;
+        deps.iter().find_map(|d| self.dependency(inner, d))
+    }
+
+    /// Why a build waits for `branch`, which it depends on; none once that
+    /// branch's head passed at its pushes' tier, or when no push of it builds
+    /// (its rules, a skip marker), or it is gone.
+    fn dependency(&self, inner: &Inner, branch: &str) -> Option<String> {
+        let git_ref = format!("refs/heads/{branch}");
+        let sha = inner.state.heads.get(&git_ref)?;
+        let tier = self.settings.rules.tier_for(&git_ref)?;
+        let whole = |q: &Request| q.is_whole() && q.sha == *sha && q.tier == tier;
+        let ended = inner.records.values().rev().find(|r| {
+            whole(&r.request) && matches!(r.build.state, BuildState::Success | BuildState::Failure)
+        });
+        let passed = match ended {
+            Some(r) => r.build.state == BuildState::Success,
+            // Its build may have left the history.
+            None => inner.state.green.get(&git_ref) == Some(sha),
+        };
+        if passed {
+            return None;
+        }
+        if busy(inner).iter().any(whole) {
+            return Some(format!("after its dependency {branch}"));
+        }
+        if ended.is_some() {
+            return Some(format!("its dependency {branch} failed"));
+        }
+        let left_out = |k: &Skipped| k.git_ref == git_ref && k.sha == *sha;
+        if inner.state.skipped.iter().any(left_out) {
+            return None;
+        }
+        Some(format!("its dependency {branch} was not built"))
+    }
+
+    /// Reads BRANCH-DEP.md ([`deps`]) at `heads`, as fetched. When git cannot
+    /// say, what was read before stays.
+    async fn read_deps(&self, heads: &Heads) {
+        let (table, files) = match self.dep_table(heads).await {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("bana daemon: {}: {}: {e}", self.settings.prefix, deps::FILE);
+                return;
+            }
+        };
+        let mut inner = self.lock();
+        (inner.deps, inner.dep_files) = (table, files);
+    }
+
+    async fn dep_table(
+        &self,
+        heads: &Heads,
+    ) -> Result<(deps::Table, BTreeMap<String, deps::Table>), String> {
+        let origin = "refs/remotes/origin/";
+        // A clone that does not know its default branch has the branches' own copies alone.
+        let head = "refs/remotes/origin/HEAD";
+        let find = ["rev-parse", "--verify", "--quiet", head];
+        let (merged, default) = if self.git(&find, 30).await.is_ok() {
+            // The default branch is in the list too: nothing waits for it.
+            let merged = format!("--merged={head}");
+            let args = ["for-each-ref", &merged, "--format=%(refname)", origin];
+            (self.git(&args, 30).await?, self.dep_file(head).await?)
+        } else {
+            Default::default()
+        };
+        let merged: BTreeSet<&str> = merged
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix(origin))
+            .collect();
+        let known = self.lock().dep_files.clone();
+        let mut files = BTreeMap::new();
+        let mut own = Vec::new();
+        for (git_ref, sha) in heads {
+            let Some(branch) = git_ref.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if merged.contains(branch) {
+                continue;
+            }
+            if !files.contains_key(sha) {
+                let table = match known.get(sha) {
+                    Some(t) => t.clone(),
+                    None => self.dep_file(sha).await?,
+                };
+                files.insert(sha.clone(), table);
+            }
+            own.push((branch, sha));
+        }
+        let own = own.into_iter().map(|(b, sha)| (b, &files[sha]));
+        let mut table = deps::without_cycles(&deps::effective(&default, own));
+        for on in table.values_mut() {
+            on.retain(|d| {
+                !merged.contains(d.as_str()) && heads.contains_key(&format!("refs/heads/{d}"))
+            });
+        }
+        table.retain(|_, on| !on.is_empty());
+        Ok((table, files))
+    }
+
+    /// The file at `commit`; an empty table when it is not there.
+    async fn dep_file(&self, commit: &str) -> Result<deps::Table, String> {
+        let there = ["ls-tree", "--name-only", commit, "--", deps::FILE];
+        if self.git(&there, 30).await?.trim().is_empty() {
+            return Ok(deps::Table::new());
+        }
+        let blob = format!("{commit}:{}", deps::FILE);
+        Ok(deps::parse(
+            &self.git(&["cat-file", "-p", &blob], 30).await?,
+        ))
+    }
+
     /// Marks the queue as waiting, and why.
     fn hold(&self, why: Option<&str>) {
         let mut inner = self.lock();
@@ -4424,9 +4574,10 @@ impl Shared {
             if inner.stopping {
                 return None;
             }
-            // Paused: the pushes wait, the rest may pass them.
-            let Some(id) = next_up(&inner) else {
-                inner.waiting = Some(PAUSED.into());
+            // Paused, or behind a branch it depends on: that build waits, the
+            // rest may pass it.
+            let Some(id) = self.next_up(&inner) else {
+                inner.waiting = inner.state.paused.then(|| PAUSED.into());
                 self.publish(&inner);
                 return None;
             };
@@ -4471,7 +4622,7 @@ impl Shared {
         inner.watcher.lock_holder = None;
         inner.waiting = None;
         // It may have been cancelled, or the project paused, meanwhile.
-        if next_up(&inner) != Some(id) || inner.stopping {
+        if self.next_up(&inner) != Some(id) || inner.stopping {
             drop(inner);
             self.release_lock(&[std::process::id()]);
             self.run.notify_one();
@@ -6172,18 +6323,6 @@ fn retry_eligible(r: &Request, heads: &Heads) -> bool {
             || heads.get(&r.git_ref) == Some(&r.sha))
 }
 
-/// The queued build to start next: the first, or while the owner has paused
-/// automatic builds, the first that does not wait for that.
-fn next_up(inner: &Inner) -> Option<u64> {
-    inner.state.queue.iter().copied().find(|id| {
-        !inner.state.paused
-            || inner
-                .records
-                .get(id)
-                .is_some_and(|r| !r.request.is_held_by_pause())
-    })
-}
-
 /// What waits in the queue, and what runs.
 fn busy(inner: &Inner) -> Vec<Request> {
     let running = inner.running.as_ref().map(|r| &r.id);
@@ -6800,9 +6939,13 @@ exec git \"$@\"
     }
 
     pub(crate) async fn poll(d: &Daemon) {
-        let n = d.0.lock().polls;
+        let want = {
+            let inner = d.0.lock();
+            // One that runs now may have listed the refs before the test's push.
+            inner.polls + 1 + u64::from(inner.polling)
+        };
         d.poll_now();
-        until("a poll", || d.0.lock().polls > n).await;
+        until("a poll", || d.0.lock().polls >= want).await;
     }
 
     pub(crate) async fn finished(d: &Daemon, id: u64) -> Record {
@@ -7172,6 +7315,8 @@ exec git \"$@\"
             watcher: Watcher::default(),
             waiting: None,
             seq: 6,
+            deps: deps::Table::new(),
+            dep_files: BTreeMap::new(),
             polls: 0,
             polling: false,
             stopping: false,
@@ -8211,7 +8356,7 @@ exec git \"$@\"
         // All of them wait for the pause; Run now goes before them, and runs.
         let line = d.line();
         assert_eq!(line.len(), 6);
-        assert!(line.iter().all(|(_, held)| *held));
+        assert!(line.iter().all(|(_, held)| held.as_deref() == Some(PAUSED)));
         assert_eq!(d.next_place(), None);
         let now = d.run_now("side", "quick", None).unwrap();
         assert_eq!(finished(&d, now).await.build.state, BuildState::Success);
@@ -8245,6 +8390,106 @@ exec git \"$@\"
         let e = d.queue_build("main", None, None).await.unwrap_err();
         assert!(e.starts_with("cannot fetch o/r: "), "{e}");
         assert!(d.line().is_empty());
+        d.shutdown().await;
+        p.remove();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_branch_waits_for_the_branches_it_depends_on() {
+        let p = Project::new("deps");
+        let table = |rows: &str| {
+            let head = "| Branch | Depends on |\n|---|---|\n";
+            std::fs::write(p.work.join(deps::FILE), format!("{head}{rows}")).unwrap();
+        };
+        let why = |d: &Daemon, r: &str| {
+            let q = d.summary().queue;
+            let q = q.into_iter().find(|q| q.git_ref == r);
+            q.unwrap_or_else(|| panic!("{r} is not queued")).waiting
+        };
+        let d = start(&p, "").await;
+
+        // `api` is queued ahead of `zed` by its name; its own copy says it needs zed.
+        p.set("hold", true);
+        p.commit("fail", "zed");
+        p.push("zed");
+        table("| `api` | `zed` |\n| zed | api, gone |\n");
+        p.commit("pass", "api");
+        p.push("api");
+        poll(&d).await;
+        // Only the row of the branch itself counts there, so zed waits for nothing.
+        until("zed to build", || d.running().is_some()).await;
+        assert_eq!(d.running().unwrap().1, "zed");
+        let after = Some("after its dependency zed".to_string());
+        assert_eq!(why(&d, "api"), after);
+        assert_eq!(d.line()[0].1, after);
+        let (zed, api) = (d.running().unwrap().0, d.line()[0].0.id);
+        p.set("hold", false);
+
+        // zed failed: api waits on, and other branches pass it.
+        assert_eq!(finished(&d, zed).await.build.state, BuildState::Failure);
+        until("the failure", || {
+            why(&d, "api").as_deref() == Some("its dependency zed failed")
+        })
+        .await;
+        git(&p.work, &["checkout", "-q", "--detach", "origin/main"]);
+        p.commit("pass", "other");
+        p.push("other");
+        poll(&d).await;
+        assert_eq!(finished(&d, 3).await.request.git_ref, "refs/heads/other");
+        assert_eq!(d.next_place(), None);
+        // Run now does not wait.
+        let now = d.run_now("api", "nightly", None).unwrap();
+        assert_eq!(finished(&d, now).await.build.state, BuildState::Success);
+        // A restart does not forget.
+        d.shutdown().await;
+        let d = start(&p, "").await;
+        assert_eq!(why(&d, "api").as_deref(), Some("its dependency zed failed"));
+
+        // A push that fixes zed builds, then api.
+        git(&p.work, &["checkout", "-q", "--detach", "origin/zed"]);
+        p.commit("pass", "zed again");
+        p.push("zed");
+        poll(&d).await;
+        let built = finished(&d, api).await;
+        assert_eq!(built.build.state, BuildState::Success);
+        let zed = d.builds(None, 50).into_iter().find(|b| b.git_ref == "zed");
+        assert_eq!(zed.unwrap().state, BuildState::Success);
+
+        // A row on the default branch counts for any branch. bana never built
+        // `old`, so `page` waits; merged, it holds nothing.
+        d.set_paused(true);
+        git(&p.work, &["checkout", "-q", "--detach", "origin/main"]);
+        table("| page | old |\n");
+        p.commit("pass", "the table");
+        p.push("main");
+        p.commit("pass", "old");
+        p.push("old");
+        git(&p.work, &["checkout", "-q", "--detach", "HEAD~1"]);
+        p.commit("pass", "page");
+        p.push("page");
+        poll(&d).await;
+        assert_eq!(why(&d, "page").as_deref(), Some(PAUSED));
+        let old = d
+            .line()
+            .into_iter()
+            .find(|(r, _)| r.git_ref.ends_with("/old"));
+        d.cancel(old.unwrap().0.id, "test").unwrap();
+        d.set_paused(false);
+        until("old", || {
+            why(&d, "page").as_deref() == Some("its dependency old was not built")
+        })
+        .await;
+        let page = d
+            .line()
+            .into_iter()
+            .find(|(r, _)| r.git_ref.ends_with("/page"));
+        let page = page.unwrap().0.id;
+        git(
+            &p.work,
+            &["push", "-q", "origin", "origin/old:refs/heads/main"],
+        );
+        poll(&d).await;
+        assert_eq!(finished(&d, page).await.build.state, BuildState::Success);
         d.shutdown().await;
         p.remove();
     }
