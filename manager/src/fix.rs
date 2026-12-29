@@ -1281,7 +1281,7 @@ pub fn drop_fix(
     let f = record(dir, name)?;
     if crate::issue::running(dir, &f.fix) {
         return Err(Error::Refused(format!(
-            "Claude Code works on {} now: stop it first (bana's page), or wait",
+            "Claude works on {} now: stop it first (bana's page), or wait",
             f.fix
         )));
     }
@@ -3240,7 +3240,7 @@ fn nfkc_units(c: char) -> usize {
 }
 
 /// Percent-encoding for a URL's query: all but the unreserved characters.
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     s.bytes()
         .map(|b| match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
@@ -3251,7 +3251,7 @@ fn url_encode(s: &str) -> String {
         .collect()
 }
 
-fn sh_quote(s: &str) -> String {
+pub(crate) fn sh_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 

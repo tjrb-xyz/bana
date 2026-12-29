@@ -23,7 +23,6 @@
 #   bana fix drop [FIX] [--force] [--delete-branch]   remove the worktree (--force: with its
 #                          changes) and the daemon's round builds; the branch stays while
 #                          it has commits
-#   bana fix open [FIX]    the session of an issue Claude worked on, in Claude Desktop
 #   FIX: the commit's first digits (4 or more), or issue-12 for an issue's; by default the fix
 #   you are in, else the newest.
 #   Claude Code works in the worktree with your own settings, plus rules against git push:
@@ -436,23 +435,6 @@ fix_push() { # [FIX] [--pr]
 # KEY of FIX's issue.json.
 fix_issue() { fix_json "$2" <"$home/fix/$1.d/issue.json" 2>/dev/null || true; } # FIX KEY
 
-# An issue's session, in Claude Desktop: Claude Code hands it over, and Desktop goes on with
-# it in the worktree.
-fix_open() { # [FIX]
-  local x sid wt
-  (($# <= 1)) || fix_usage
-  case ${1:-} in -*) fix_usage ;; esac
-  x=$(fix_find "${1:-}")
-  [[ $x == issue-* ]] || die "bana fix open is for an issue's session (issue-12), not $x: bana fix starts Claude Code on a failure"
-  [[ $(fix_issue "$x" state) != running ]] || die "Claude Code still works on $x: wait, or stop it on bana's page"
-  sid=$(fix_issue "$x" session) wt=$(fx "$x" worktree)
-  [[ -n $sid ]] || die "$x has no session yet"
-  [[ -d $wt ]] || die "$wt: the worktree is gone"
-  command -v claude >/dev/null || die "Claude Code (claude) is not on PATH: https://claude.com/claude-code"
-  cd "$wt" || die "No worktree $wt"
-  claude --desktop --resume "$sid" || die "Claude Desktop did not open it. In a terminal: cd $wt && claude --resume $sid"
-}
-
 fix_drop() { # [FIX] [--force] [--delete-branch]
   local name='' x m out n flags=() fix_port=''
   while (($#)); do
@@ -496,7 +478,6 @@ fix_main() {
   list) shift; (($# == 0)) || fix_usage; fix_list ;;
   push) shift; fix_push "$@" ;;
   drop) shift; fix_drop "$@" ;;
-  open) shift; fix_open "$@" ;;
   *) fix_start "$@" ;;
   esac
 }

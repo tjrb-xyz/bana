@@ -1,51 +1,58 @@
 # Issues for Claude: a GitHub issue becomes a pull request
 
-Open an issue in your repository, say what you want, and put the label `claude` on it. The [daemon](DAEMON.md) on
-your machine sees it, Claude Code works on it there, and a draft pull request comes back. A question gets its answer
-as a comment. It uses your own Claude sign-in and your plan's limits: there is no API key.
+Open an issue in your repository, say what you want, and put the label `claude` on it. Claude works on it in Claude
+Desktop, on your machine, and a draft pull request comes back. A question gets its answer as a comment. It uses your
+own Claude sign-in and your plan's limits: there is no API key, and nothing to type in a terminal.
 
-## Turn it on
+## Set it up
 
-It is off until a project names a label.
+Once, for every project bana builds. You need [Claude Desktop](https://claude.com/download), signed in, on the machine
+[bana's daemon](DAEMON.md) runs on.
 
-1. [Claude Code](https://claude.com/claude-code) on the machine, 2.1.341 or newer. Run `claude` once in a terminal
-   and sign in. (Claude Desktop alone does not bring the `claude` command.)
-2. In `.github/bana.conf`:
+1. On bana's page, under *Issues for Claude*, press **Set up in Claude Desktop**. A new session opens there, with the
+   request typed.
+2. Allow the folder (`~/.bana/issues.d`, bana's own), press send, and allow the scheduled task Claude makes.
 
-   ```ini
-   issue.label = claude
-   ```
+That task, `bana-issues`, looks for an issue every 10 minutes while Claude Desktop is open and the machine is awake.
+Its first look has bana make the label `claude` in each repository, so you only have to pick it. The page says when it
+last looked.
 
-3. `gh label create claude` in the checkout, once, then `bana add`.
+You see and change the task under *Scheduled* in Claude Desktop. Without the task, bana leaves labelled issues as they
+are.
 
 ## Use it
 
-- **Ask.** Open an issue and label it. Write it as for a colleague who knows the code and cannot ask you back.
-  `gh issue create --label claude` does both, and so does the GitHub app on a phone.
+- **Ask.** Open an issue and label it, on github.com or in the GitHub app on a phone. Write it as for a colleague who
+  knows the code and cannot ask you back.
 - **bana has it** when the label is gone and 👀 is on the issue. The page lists it under *Issues for Claude*:
-  waiting, working (with *Stop*), done or failed.
+  waiting, working (with *Stop*), done or failed. *Start now* opens Claude Desktop with the words typed that take it at
+  once.
+- **Watch.** Each issue is a session of its own in Claude Desktop, among the task's runs. Read along, or write there.
 - **A change** comes back as a draft pull request that closes the issue when you merge it, with what Claude did and
   how it was tested. Its branch, `bana/issue-12`, is pushed as you, so its CI runs as for any push of yours.
 - **An answer**, or why Claude did not finish, comes back as a comment.
-- **Go on**: comment on the issue, then put the label on again. Claude reads the new comment and goes on, on the
-  same branch and pull request. After that pull request is merged or closed, it starts a new one.
-- **Take over**: *Open in Claude Desktop* on the page, or `bana fix open issue-12`. The session opens there with
-  everything Claude read and did, in the issue's worktree.
+- **Go on** in the session: what Claude commits after that goes to the same pull request, and what it only says stays
+  in the session. Or comment on the issue and put the label on again: a new session reads the comment and goes on,
+  on the same branch and pull request. After that pull request is merged or closed, it starts a new one.
 
-Issues wait their turn, first in, first out, one at a time on the machine. What waits is on disk: a restart loses
-nothing, and a run that a restart cut is started once more. bana does not [update itself](DAEMON.md#upgrades) while
-Claude works.
+Issues wait their turn, first in, first out, one at a time on the machine. What waits is on disk. A session goes on
+while bana restarts; an issue whose session ended before Claude was done goes to the next one, once. After three hours
+bana takes an issue back. bana does not [update itself](DAEMON.md#upgrades) while Claude works.
 
-## Why Claude Code, and not Claude Desktop
+## How it works
 
-No other program can start work in Claude Desktop. Its links
-([support.claude.com](https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link)) fill in a
-prompt and wait for you to send it. Claude Code's `claude -p` runs unattended, with the same sign-in, and
-[draws on the same plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).
-Afterwards the session [opens in Claude Desktop](https://code.claude.com/docs/en/desktop), where you go on with it.
+No other program can start work in Claude Desktop: a
+[link](https://support.claude.com/en/articles/14729294-open-claude-desktop-with-a-link) only types a prompt for you.
+Its own [scheduled tasks](https://code.claude.com/docs/en/desktop-scheduled-tasks) start by themselves, so bana has one
+come and ask:
 
-bana gives Claude Code none of its environment's keys (`ANTHROPIC_API_KEY` and the like), so it cannot end up on
-API billing.
+1. The daemon sees the label at its next look at GitHub, and keeps the issue on disk.
+2. The task begins a session in `~/.bana/issues.d`. bana's hook there asks the daemon first: when no issue waits, the
+   run ends before Claude is asked anything, so an empty look uses nothing of your plan.
+3. Otherwise Claude calls bana's MCP tool `next_issue`, and gets the issue, a git worktree and what to do.
+4. When Claude stops, the hook tells the daemon, which pushes the branch and opens the pull request, or comments.
+
+bana writes that folder (`.mcp.json` and `.claude/settings.local.json`) and keeps it up to date.
 
 ## Who may ask
 
@@ -63,20 +70,19 @@ So whoever can act as you on GitHub can have Claude work on your machine. Guard 
 
 ## What Claude may do
 
-- Claude reads and writes one git worktree, `~/.bana/<prefix>/fix/issue-12`. Your checkout stays as it is.
+- Claude writes in one git worktree for each issue, `~/.bana/<prefix>/fix/issue-12`. Your checkout stays as it is.
 - Its commands run in [Claude Code's sandbox](https://code.claude.com/docs/en/sandboxing): no network, no writes
-  outside the worktree, and nothing of your home directory but the toolchains (`~/.cargo`, `~/.rustup`, `~/.nvm` and
+  outside the worktrees, and nothing of your home directory but the toolchains (`~/.cargo`, `~/.rustup`, `~/.nvm` and
   the like, without cargo's credentials). If the sandbox cannot start, nothing runs. So Claude cannot install a new
   dependency: it says so, and you add it.
-- It has no web, none of your connectors, and none of your own Claude Code settings; the repository's `CLAUDE.md`
-  and `.claude/` count.
+- It has no web. Whatever else would ask you is refused while it works on an issue, since nobody is there to answer.
 - It tests with bana's rounds, as in [a fix](FIX.md#the-loop): the project's CI at `daemon.tier`, on this machine.
   Only a round of all the jobs that passed can be committed, and only bana commits and pushes, to `bana/issue-N`.
-- It stops after `issue.turns` turns, `issue.budget_usd` dollars (Claude Code's own estimate, also on a plan) or three
-  hours.
 
 What this leaves open:
 
+- The sessions are yours: your own Claude settings and connectors are there too. A tool you allowed always, in every
+  folder, is allowed here.
 - A round's macOS jobs run the code Claude wrote as you, outside any sandbox, before you have read it, like the jobs
   of [a push](DAEMON.md#trust). They get no GitHub token unless `fix.token = gh`.
 - A sandbox is a guard and no proof against a program written to break out.
@@ -89,14 +95,16 @@ In bana.conf, taken at `bana add`:
 
 | Key | Default | What |
 |---|---|---|
-| `issue.label` | none | the label that hands an issue of yours to Claude; `none`: no label |
-| `issue.turns` | `100` | at most this many turns each time |
-| `issue.budget_usd` | `10` | at most this many dollars each time |
+| `issue.label` | `claude` | the label that hands an issue of yours to Claude; `none`: this project takes no issues |
 | `fix.rounds` | `5` | the CI rounds Claude has each time |
 
-bana looks for `claude` on the daemon's PATH (yours, as `bana daemon install` found it), then in `~/.local/bin`,
-`/opt/homebrew/bin` and `/usr/local/bin`.
-
 An issue's files are in `~/.bana/<prefix>/fix/issue-12.d/`: `issue.json` (where it stands), `brief.md` (the issue as
-Claude got it), `prompt.txt`, and `claude.jsonl` (what Claude Code printed). `bana fix list` shows it among the
-fixes, and `bana fix drop issue-12` removes it.
+Claude got it) and `told.json` (all it was told). `bana fix list` shows it among the fixes, and
+`bana fix drop issue-12` removes it.
+
+## When nothing happens
+
+- **The page says Claude Desktop last looked long ago.** It is closed, the machine slept, or the task is off or gone.
+  Open Claude Desktop, and look under *Scheduled*; *Set up in Claude Desktop* makes the task again.
+- **The label stays on.** The page says why under *Pushes not built, issues not taken*, or the project is paused.
+- **A run says "bana does not answer".** The daemon is not running: `bana doctor` says why.

@@ -301,7 +301,6 @@ stops with changes no round tested. Claude works with your own Claude Code setti
 ```sh
 bana fix list                              # the fixes: where each stands, rounds, branch, worktree
 bana fix brief [FIX]                       # what failed, where and how it ran
-bana fix open issue-12                     # the session of an issue Claude worked on (below), in Claude Desktop
 bana fix push [FIX] [--pr]                 # push the branch (the daemon builds it); --pr opens a pull request
 bana fix drop [FIX] [--force] [--delete-branch]   # remove the worktree and round builds; the branch stays while it has commits
 ```
@@ -312,19 +311,17 @@ bana-manager: the daemon's (`bana daemon install`), else one bana builds with ca
 
 ## Hand Claude an issue
 
-Open a GitHub issue that says what you want, and label it: with `issue.label = claude` in bana.conf, the daemon has
-Claude Code work on it on this machine, on your own Claude sign-in, and a draft pull request comes back. A question
-gets its answer as a comment.
+Open a GitHub issue that says what you want, and label it `claude`. Claude works on it in Claude Desktop, on this
+machine and your own Claude plan, and a draft pull request comes back. A question gets its answer as a comment.
 
-```sh
-gh label create claude                          # once in a repository; and issue.label = claude, then bana add
-gh issue create --label claude                  # or on github.com, or on a phone
-```
+Set it up once, for all your projects: press *Set up in Claude Desktop* on bana's page, under *Issues for Claude*, then
+send what it typed there. That makes a scheduled task in Claude Desktop that looks for an issue every 10 minutes. A look
+that finds none uses nothing of your plan.
 
-Comment and label it again to go on; *Open in Claude Desktop* on the page takes the session over. Only an issue you
-opened and labelled yourself is taken, and Claude gets only your own words from it. It works in a worktree of its
-own, in Claude Code's sandbox and without network, and only what passed your project's CI on this machine is pushed.
-[docs/ISSUES.md](docs/ISSUES.md) has how to turn it on, its limits, and what it leaves open.
+Write in the session to go on, or comment on the issue and label it again. Only an issue you opened and labelled
+yourself is taken, and Claude gets only your own words from it. It works in a worktree of its own, in Claude Code's
+sandbox and without network, and only what passed your project's CI on this machine is pushed.
+[docs/ISSUES.md](docs/ISSUES.md) has how it works, its limits, and what it leaves open.
 
 ## The CI report
 
@@ -596,7 +593,7 @@ Every key can be overridden by `BANA_<KEY>` in the environment (`plan.path.rust`
 | `ci.log` | `yes` | `bana ci` keeps act's output in `~/.bana/<prefix>/ci/last.log` for `bana fix`, through a pipe, so Linux jobs print without colours; `no` gives act your terminal, and keeps nothing |
 | `daemon.*` | | which pushes the daemon builds, and how ([docs/DAEMON.md](docs/DAEMON.md#settings)) |
 | `fix.*` | | a fix's rounds and their token ([docs/DAEMON.md](docs/DAEMON.md#settings)), and `bana fix --headless`'s limits ([docs/FIX.md](docs/FIX.md#headless)) |
-| `issue.*` | | the label that hands an issue of yours to Claude Code, and its limits ([docs/ISSUES.md](docs/ISSUES.md#settings)) |
+| `issue.label` | `claude` | the label that hands an issue of yours to Claude, in Claude Desktop ([docs/ISSUES.md](docs/ISSUES.md#settings)); `none`: no issues |
 | `keep`, `keep_max_gb` | , `0` | what `keep-builds` keeps (git clean `-e` patterns), and the size that starts one over |
 | `plan.*` | | how `plan` picks jobs ([Tiers and plan](#tiers-and-plan)) |
 | `tart_name` | `bana-tart` | the Tart VM `bana tart up` makes ([More machines](#more-machines)) |

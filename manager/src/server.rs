@@ -11,7 +11,8 @@
 //! heads fetched, tiers from the settings, fixes by their commit's hex
 //! digits, jobs by their ids and releases by their tags.
 
-use crate::daemon::{Daemon, RoundError, ROUND_WAIT};
+use crate::daemon::{Daemon, RoundError, Who, ROUND_WAIT};
+use crate::desk;
 use crate::fix;
 use crate::guard::{err, guarded, health, Access};
 use crate::registry::Registry;
@@ -516,6 +517,9 @@ pub fn daemon_router(r: Arc<Registry>, access: Arc<Access>) -> Router {
         .route("/health", get(daemon_health))
         .route("/projects", get(projects).post(rescan))
         .route("/queue", get(machine_queue))
+        .route("/issues/look", post(look_for_issue))
+        .route("/issues/next", post(next_issue))
+        .route("/issues/finish", post(finish_issue))
         .route("/p/{prefix}/local", get(project_local))
         .route("/p/{prefix}/{*rest}", any(forward))
         .with_state(r);
@@ -604,6 +608,44 @@ async fn machine_queue(State(r): R) -> Response {
     rows(r.queue())
 }
 
+/// Claude Desktop's scheduled task looks for an issue: {why} it finds none.
+async fn look_for_issue(State(r): R) -> Response {
+    match r.look() {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+}
+
+/// The next issue, for the session that asks: what Claude is told, or {why}
+/// there is none. On a task of its own: a session that goes away while its
+/// worktree is made leaves no half of one.
+async fn next_issue(State(r): R, Json(who): Json<Who>) -> Response {
+    let next = tokio::spawn(async move { r.next_issue(who).await });
+    match next.await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(v) => Json(v).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Finished {
+    session: String,
+    /// Claude's last words.
+    said: String,
+    /// What stopped it, when it was not done.
+    failed: Option<String>,
+}
+
+/// Claude stopped: {message}, for the owner in that session.
+async fn finish_issue(State(r): R, Json(b): Json<Finished>) -> Response {
+    let done = tokio::spawn(async move { r.finish_issue(&b.session, &b.said, b.failed).await });
+    match done.await.unwrap_or_else(|e| Err(e.to_string())) {
+        Ok(message) => Json(json!({ "message": message })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e),
+    }
+}
+
 /// Reads the projects' files again (bana add, remove, pause and resume),
 /// once that is done: the projects.
 async fn rescan(State(r): R) -> Response {
@@ -686,7 +728,6 @@ fn local_routes(d: Daemon) -> Router {
         .route("/fixes/{fix}/drop", post(drop_fix))
         .route("/fixes/{fix}/forget", post(forget_fix))
         .route("/issues/{n}/stop", post(stop_issue))
-        .route("/issues/{n}/open", post(open_issue))
         .route("/daemon", post(set_daemon))
         .route("/daemon/poll", post(poll))
         .route("/queue", post(queue_build))
@@ -840,21 +881,20 @@ fn local_view(d: &Daemon) -> Value {
     };
     v["skipped"] = json!(d.skipped().iter().rev().take(20).collect::<Vec<_>>());
     v["issues"] = json!(d.issues().into_iter().take(20).collect::<Vec<_>>());
+    // Claude Desktop, which works on them: when its task last looked, and the
+    // links that make the task and take an issue at once.
+    let home = d.home();
+    v["desk"] = json!(s.issue_label.as_ref().map(|label| json!({
+        "label": label, "looked": desk::looked(home), "every": desk::EVERY,
+        "setup": desk::setup_link(home), "start": desk::start_link(home),
+    })));
     v["port"] = json!(s.port);
     v
 }
 
-/// Stops Claude Code on an issue; what it committed is still pushed.
+/// Takes an issue from Claude; what it committed is still pushed.
 async fn stop_issue(State(d): D, Path(n): Path<u64>) -> Response {
-    match d.stop_issue(n) {
-        Ok(()) => Json(json!({ "issue": n })).into_response(),
-        Err(e) => err(StatusCode::CONFLICT, e),
-    }
-}
-
-/// Opens an issue's session in Claude Desktop, on this machine.
-async fn open_issue(State(d): D, Path(n): Path<u64>) -> Response {
-    match d.open_issue(n).await {
+    match d.stop_issue(n).await {
         Ok(()) => Json(json!({ "issue": n })).into_response(),
         Err(e) => err(StatusCode::CONFLICT, e),
     }

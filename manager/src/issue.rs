@@ -1,47 +1,36 @@
-//! GitHub issues handed to Claude Code, unattended, on this machine.
+//! GitHub issues handed to Claude, in Claude Desktop on this machine.
 //!
 //! The owner opens an issue and labels it (`issue.label`). The daemon sees the
 //! label ([`crate::daemon`]'s `issues`), checks that the issue is the owner's
-//! own ([`read`]), and starts Claude Code (`claude -p`, with the owner's own
-//! sign-in) in a worktree on `bana/issue-12`, as `bana fix` does for a failure
-//! ([`crate::fix`]): the fix `issue-12`, whose rounds run every job of the
-//! tier, and whose commits are green rounds' trees. A commit becomes a draft
-//! pull request; without one, Claude's last words are a comment on the issue.
+//! own ([`read`]), and keeps it for the next session of Claude Desktop that
+//! asks for one ([`crate::desk`]). That session works in a worktree on
+//! `bana/issue-12`, as one of `bana fix` does for a failure ([`crate::fix`]):
+//! the fix `issue-12`, whose rounds run every job of the tier, and whose
+//! commits are green rounds' trees. A commit becomes a draft pull request;
+//! without one, Claude's last words are a comment on the issue.
 //!
 //! This module is the part without the daemon: what GitHub says of an issue
-//! and whether it may be worked on, the worktree and the prompt ([`prepare`]),
-//! Claude Code's arguments ([`args`]) and its result ([`ended`]), and the texts
-//! posted. Beside the fix's files, in `fix/issue-12.d/`, is `issue.json`
-//! ([`Issue`]), which the daemon writes.
+//! and whether it may be worked on, the worktree and what Claude is told
+//! ([`prepare`]), and the texts posted. Beside the fix's files, in
+//! `fix/issue-12.d/`, is `issue.json` ([`Issue`]), which the daemon writes.
 //!
-//! Anyone can write in a public repository's issues, and Claude Code runs
-//! commands here. So the owner's words alone reach it: an issue they opened,
-//! last edited and labelled themselves, and their own comments. Its commands
-//! run in Claude Code's sandbox, without the network and without the home
-//! directory ([`sandbox`]).
+//! Anyone can write in a public repository's issues, and Claude runs commands
+//! here. So the owner's words alone reach it: an issue they opened, last
+//! edited and labelled themselves, and their own comments. Its commands run in
+//! Claude Code's sandbox, without the network and without the home directory.
 
 use crate::fix::{self, Error, Fix, Prepare};
 use crate::rounds::{self, Rounds};
 use crate::{actlog, daemon};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// First in each comment bana writes: the next prompt leaves those out.
 const MARK: &str = "<!-- bana -->";
-/// The oldest Claude Code whose sandbox keeps the sign-in files and the home
-/// directory from the commands it runs.
-pub const CLAUDE_MIN: [u32; 3] = [2, 1, 341];
 /// The longest text bana posts (GitHub's limit is 65,536 characters).
 const TEXT_MAX: usize = 60_000;
-/// Where toolchains live in the home directory: the commands may read these.
-const TOOLS: &[&str] = &[
-    ".asdf", ".bun", ".cargo", ".deno", ".nvm", ".pyenv", ".rbenv", ".rustup", ".volta", "go",
-];
-/// Secrets inside those.
-const TOOL_SECRETS: &[&str] = &[".cargo/credentials", ".cargo/credentials.toml"];
-
 /// Where an issue's work is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -66,21 +55,27 @@ pub struct Issue {
     pub asked_at: i64,
     pub started_at: Option<i64>,
     pub ended_at: Option<i64>,
-    /// Times Claude was started since it was asked: a run the daemon's end cut
-    /// short is started once more.
+    /// Sessions that began on it since it was asked: after one that ended
+    /// before Claude was done, the next goes on.
     pub attempts: u32,
     /// The label, until GitHub says it is off.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
-    /// Claude Code while it runs, and when it started (`ps`).
+    /// The session of Claude Desktop that has it, or had it last.
+    pub session: Option<String>,
+    /// bana's MCP server in that session, and when it started (`ps`): there as
+    /// long as the session is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pid_start: Option<String>,
-    /// The last session: `claude --desktop --resume` opens it.
-    pub session: Option<String>,
-    pub turns: Option<u64>,
-    pub cost_usd: Option<f64>,
+    /// The owner stopped it: the session's tools refuse, and nothing more of
+    /// it goes on GitHub.
+    pub stopped: bool,
+    /// Where its pull request goes.
+    pub base: String,
+    /// Its branch as GitHub has it: commits after it are to be pushed.
+    pub tip: String,
     /// Its pull request's page.
     pub pull: Option<String>,
     /// Why it failed.
@@ -245,13 +240,12 @@ pub fn read(v: &Value, owner: &str, label: &str) -> Result<Asked, String> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ready {
     pub fix: Fix,
-    /// Its state directory: prompt.txt, claude.jsonl.
-    pub state: PathBuf,
-    /// The branch's commit now: commits after it are this run's.
-    pub tip: String,
+    /// What Claude is to do, but for the issue itself ([`Ready::brief`]).
+    pub how: String,
+    pub brief: String,
 }
 
-/// The worktree of issue `n` on its branch, its fix.json, brief and prompt.
+/// The worktree of issue `n` on its branch, its fix.json and brief.
 /// `head` is the default branch's commit. An issue asked for again goes on with
 /// its branch, brought up to `pushed` (origin's, commits added on GitHub) when
 /// that is ahead. `over`: its pull request was merged or closed, so the work
@@ -321,10 +315,6 @@ pub fn prepare(
             notes.push(format!("submodules: not updated ({e})"));
         }
     }
-    if let Err(e) = fix::claude_settings(p, &checkout, &wt) {
-        notes.push(e);
-    }
-    let tip = g(&wt, &["rev-parse", "--verify", "HEAD^{commit}"], 30).map_err(Error::Failed)?;
     let now = fix::now();
     let record = Fix {
         version: fix::VERSION,
@@ -356,13 +346,13 @@ pub fn prepare(
     let _ = std::fs::remove_file(state.join("gate"));
 
     let commits = fix::count(&p.git, p.path.as_deref(), &checkout, &sha, &branch).unwrap_or(0);
-    fix::write(&state.join("brief.md"), brief(n, asked).as_bytes())?;
-    let prompt = prompt(n, asked, &record, commits, each);
-    fix::write(&state.join("prompt.txt"), prompt.as_bytes())?;
+    let half = !made && g(&wt, &["status", "--porcelain"], 60).is_ok_and(|s| !s.trim().is_empty());
+    let brief = brief(n, asked);
+    fix::write(&state.join("brief.md"), brief.as_bytes())?;
     Ok(Ready {
+        how: how(n, asked, &record, commits, half, each),
+        brief,
         fix: record,
-        state,
-        tip: tip.trim().to_string(),
     })
 }
 
@@ -378,35 +368,37 @@ fn brief(n: u64, a: &Asked) -> String {
     out
 }
 
-/// Claude's first message.
-fn prompt(n: u64, a: &Asked, f: &Fix, commits: u64, rounds: u32) -> String {
+/// What Claude is to do. `half`: files changed and not committed are there.
+fn how(n: u64, a: &Asked, f: &Fix, commits: u64, half: bool, rounds: u32) -> String {
     let repo = f.repo.as_deref().unwrap_or("this repository");
-    let earlier = match commits {
+    let mut earlier = match commits {
         0 => String::new(),
         n => format!(
             " It has {n} commit{} of your earlier work on this issue: read them (git log), then the newest comment, and go on from there.",
             if n == 1 { "" } else { "s" }
         ),
     };
+    if half {
+        earlier.push_str(" It also has changes nobody committed, from a session that ended early: look at them (git status, git diff) before you go on.");
+    }
     format!(
-        "Work on GitHub issue #{n} of {repo}. The repository's owner wrote it and handed it to you through bana, their build tool. You work unattended: nobody answers questions while you work.
+        "Work on GitHub issue #{n} of {repo}, whose text is in `issue`. The repository's owner wrote it and handed it to you through bana, their build tool. You work unattended: nobody answers questions while you work.
 
-{issue}
----
-
-Where you are: a git worktree of {repo}, on branch {branch}, made at {sha} of {base}.{earlier}
+Where you are to work: {wt}, a git worktree of {repo}, on branch {branch}, made at {sha} of {base}.{earlier}
 
 How to work:
-- Read the repository's own instructions first (CLAUDE.md, AGENTS.md, CONTRIBUTING.md), then do what the issue asks, and no more.
-- Your shell runs in a sandbox: no network, and it writes only in this worktree. git's own directory is read-only: git log and git diff work, git add, commit and push do not.
+- Use that directory's full path for files, and begin every shell command with cd {wt} && (a command starts elsewhere).
+- Read the repository's own instructions there first (CLAUDE.md, AGENTS.md, CONTRIBUTING.md), then do what the issue asks, and no more.
+- Your shell runs in a sandbox: no network, and it writes only in that worktree. git's own directory is read-only: git log and git diff work, git add, commit and push do not.
 - Test with bana's run_jobs tool: it runs the project's whole CI on this machine, on the worktree as it is. You have {rounds} such round{s}. With `jobs` it runs only some; the last one must run them all (leave `jobs` out).
 - When that round is green, call commit_fix with a commit message that says why (include_new_files: true for files you added). It is the only way to commit. bana pushes the branch and opens a draft pull request once you stop.
 - If the issue asks a question, or nothing has to change, change nothing: your last message is the answer.
 - If you cannot finish, stop and say what you found, what is left, and what you need from the owner.
+- End whatever you left running in the background before your last message.
 
 Your last message goes on GitHub as it is, under the owner's name, where others may read it. Write it for the owner, in Markdown and short: what you did and why, how it was tested, and what they should look at. No greeting, no paths on this machine, no secrets, nothing from outside this repository.
 ",
-        issue = brief(n, a),
+        wt = f.worktree,
         branch = f.branch,
         sha = fix::short(&f.sha),
         base = a.base,
@@ -414,164 +406,10 @@ Your last message goes on GitHub as it is, under the owner's name, where others 
     )
 }
 
-// ---- Claude Code ---------------------------------------------------------------------------
-
-/// What a run of Claude Code may use.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Limits {
-    pub turns: u32,
-    pub budget_usd: String,
-}
-
-/// `claude`'s arguments for fix `f`; its prompt comes on stdin. `mcp` is the
-/// configuration of bana's own server ([`crate::mcp::config`]), the only one it
-/// gets, and of Claude Code's own tools only those for files and commands. Nothing
-/// is asked: what the rules and the sandbox do not allow is
-/// refused. The owner's own settings stay out (`--setting-sources`), whose
-/// rules could allow more; their sign-in does not.
-pub fn args(f: &Fix, title: &str, mcp: &Value, home: &Path, l: &Limits) -> Vec<String> {
-    let wt = f.worktree.trim_end_matches('/');
-    let mut a: Vec<String> = vec![
-        "-p".into(),
-        "-n".into(),
-        fix::cut_words(&format!("{}: {}", f.fix, fix::one_line(title)), 80),
-        "--permission-mode".into(),
-        "dontAsk".into(),
-        "--max-turns".into(),
-        l.turns.to_string(),
-        "--max-budget-usd".into(),
-        l.budget_usd.clone(),
-        "--setting-sources".into(),
-        "project,local".into(),
-        "--settings".into(),
-        sandbox(f, home).to_string(),
-        "--strict-mcp-config".into(),
-        "--mcp-config".into(),
-        mcp.to_string(),
-        "--output-format".into(),
-        "stream-json".into(),
-        "--verbose".into(),
-        "--tools".into(),
-        "Bash,Edit,Glob,Grep,Read,Write".into(),
-        "--allowedTools".into(),
-    ];
-    for tool in ["Read", "Grep", "Glob", "Edit", "Write"] {
-        a.push(format!("{tool}(/{wt}/**)"));
-    }
-    for tool in [
-        "fix_brief",
-        "ci_log",
-        "run_jobs",
-        "fix_status",
-        "ci_report",
-        "commit_fix",
-    ] {
-        a.push(format!("mcp__bana__{tool}"));
-    }
-    a
-}
-
-/// The settings that hold Claude's commands in: the sandbox, or nothing runs;
-/// no network; of the home directory, the worktree and the toolchains to read;
-/// and git's directory to read only, since bana's git, outside the sandbox,
-/// trusts what is in it.
-fn sandbox(f: &Fix, home: &Path) -> Value {
-    let wt = Path::new(&f.worktree);
-    let git = fix::common_dir(Path::new(&f.checkout))
-        .unwrap_or_else(|| Path::new(&f.checkout).join(".git"));
-    let at = |names: &[&str]| -> Vec<PathBuf> { names.iter().map(|n| home.join(n)).collect() };
-    json!({
-        "permissions": {
-            "blockReadsOutsideWorkingDirectories": true,
-            "deny": fix::own_files(wt),
-        },
-        "sandbox": {
-            "enabled": true,
-            "failIfUnavailable": true,
-            "autoAllowBashIfSandboxed": true,
-            "allowUnsandboxedCommands": false,
-            "network": {"allowedDomains": []},
-            "filesystem": {
-                "allowRead": at(TOOLS),
-                "denyRead": at(TOOL_SECRETS),
-                "denyWrite": [git, wt.join(".git"), wt.join(".claude")],
-            },
-        },
-    })
-}
-
-/// `claude --version` (`2.1.358 (Claude Code)`), when it is new enough.
-pub fn version(said: &str) -> Result<(), String> {
-    let v = said.split_whitespace().next().unwrap_or("");
-    let mut parts = v.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
-    let mut next = || parts.next().unwrap_or(0);
-    if [next(), next(), next()] >= CLAUDE_MIN {
-        return Ok(());
-    }
-    let [a, b, c] = CLAUDE_MIN;
-    Err(format!(
-        "Claude Code {a}.{b}.{c} or later is needed (its sandbox), and this is {}: claude update",
-        if v.is_empty() { "older" } else { v }
-    ))
-}
-
-/// How a run of Claude Code ended, from its stream-json.
-#[derive(Debug, Clone, Default, PartialEq)]
-pub struct Ended {
-    pub session: Option<String>,
-    /// It said it is done, not that a limit or an error stopped it.
-    pub ok: bool,
-    /// Its last message, or what stopped it.
-    pub text: String,
-    pub turns: Option<u64>,
-    pub cost_usd: Option<f64>,
-}
-
-pub fn ended(log: &str) -> Ended {
-    let mut e = Ended::default();
-    let mut said = String::new();
-    let mut result = None;
-    for v in log
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-    {
-        if let Some(s) = v["session_id"].as_str() {
-            e.session = Some(s.to_string());
-        }
-        if v["type"] == "assistant" && v["parent_tool_use_id"].is_null() {
-            let text: Vec<&str> = v["message"]["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(|c| c["text"].as_str())
-                .collect();
-            if !text.is_empty() {
-                said = text.join("\n\n");
-            }
-        }
-        if v["type"] == "result" {
-            result = Some(v);
-        }
-    }
-    let Some(r) = result else {
-        e.text = said;
-        return e;
-    };
-    e.ok = r["subtype"] == "success" && r["is_error"] != true;
-    e.turns = r["num_turns"].as_u64();
-    e.cost_usd = r["total_cost_usd"].as_f64();
-    let text = r["result"].as_str().unwrap_or("").trim();
-    e.text = match r["subtype"].as_str().unwrap_or("") {
-        "success" => text.to_string(),
-        "error_max_turns" => stopped("it used its turns (issue.turns)", &said),
-        "error_max_budget_usd" => stopped("it used its budget (issue.budget_usd)", &said),
-        other => stopped(other, if text.is_empty() { &said } else { text }),
-    };
-    e
-}
-
+/// The words for work that ended before Claude was done.
 pub(crate) fn stopped(why: &str, said: &str) -> String {
-    let mut out = format!("Claude Code stopped before it was done: {why}.");
+    let why = why.trim_end_matches('.');
+    let mut out = format!("Claude stopped before it was done: {why}.");
     if !said.trim().is_empty() {
         let _ = write!(out, "\n\nIts last words:\n\n{}", said.trim());
     }
@@ -599,17 +437,12 @@ pub fn public(text: &str, f: Option<&Fix>, home: &Path) -> String {
 
 /// The pull request's text.
 pub fn pull_text(n: u64, said: &str) -> String {
-    format!("{said}\n\nCloses #{n}\n\n---\n_Written by Claude Code from issue #{n}, on the owner's machine through [bana](https://github.com/tjrb-xyz/bana), and tested there with the project's CI._\n")
+    format!("{said}\n\nCloses #{n}\n\n---\n_Written by Claude from issue #{n}, on the owner's machine through [bana](https://github.com/tjrb-xyz/bana), and tested there with the project's CI._\n")
 }
 
-/// What a run that did not finish says at the end of its comment.
-pub fn ask_again(said: &str, label: &str) -> String {
-    let sign_in = if said.starts_with("Not logged in") {
-        "On the machine bana runs on, run `claude` once in a terminal and sign in. "
-    } else {
-        ""
-    };
-    format!("\n\n{sign_in}The label `{label}` asks again.")
+/// How to ask again, at the end of a comment on work that did not finish.
+pub fn ask_again(label: &str) -> String {
+    format!("\n\nThe label `{label}` asks again.")
 }
 
 /// A comment on the issue.
@@ -620,6 +453,7 @@ pub fn comment(said: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     /// GitHub's answer to [`QUERY`] for an issue `me` opened and labelled.
     fn answer() -> Value {
@@ -726,105 +560,6 @@ mod tests {
             branch: "bana/issue-12".into(),
             ..Fix::default()
         }
-    }
-
-    #[test]
-    fn claude_gets_a_sandbox_and_no_settings_of_the_owners() {
-        let l = Limits {
-            turns: 100,
-            budget_usd: "10".into(),
-        };
-        let mcp = json!({"mcpServers": {}});
-        let a = args(
-            &fix(),
-            "Add a\ndark theme",
-            &mcp,
-            Path::new("/Users/me"),
-            &l,
-        );
-        let after = |flag: &str| {
-            let i = a.iter().position(|x| x == flag).unwrap();
-            a[i + 1].as_str()
-        };
-        assert_eq!(a[0], "-p");
-        assert_eq!(after("-n"), "issue-12: Add a dark theme");
-        assert_eq!(after("--permission-mode"), "dontAsk");
-        assert_eq!(
-            (after("--max-turns"), after("--max-budget-usd")),
-            ("100", "10")
-        );
-        assert_eq!(after("--setting-sources"), "project,local");
-        assert_eq!(after("--mcp-config"), mcp.to_string());
-        assert_eq!(after("--tools"), "Bash,Edit,Glob,Grep,Read,Write");
-        assert_eq!(
-            after("--allowedTools"),
-            "Read(//Users/me/.bana/r/fix/issue-12/**)"
-        );
-        // Bash runs in the sandbox or not at all: no rule allows it.
-        assert!(!a.iter().any(|x| x.starts_with("Bash(")), "{a:?}");
-        let s: Value = serde_json::from_str(after("--settings")).unwrap();
-        let sb = &s["sandbox"];
-        for (key, want) in [
-            ("enabled", true),
-            ("failIfUnavailable", true),
-            ("autoAllowBashIfSandboxed", true),
-            ("allowUnsandboxedCommands", false),
-        ] {
-            assert_eq!(sb[key], want, "{key}");
-        }
-        assert_eq!(sb["network"]["allowedDomains"], json!([]));
-        assert_eq!(
-            s["permissions"]["blockReadsOutsideWorkingDirectories"],
-            true
-        );
-        let deny = sb["filesystem"]["denyWrite"].as_array().unwrap();
-        assert!(deny.contains(&json!("/Users/me/code/r/.git")), "{deny:?}");
-    }
-
-    #[test]
-    fn the_oldest_claude_code_it_takes() {
-        assert_eq!(version("2.1.358 (Claude Code)\n"), Ok(()));
-        assert_eq!(version("2.1.341"), Ok(()));
-        assert_eq!(version("3.0.0 (Claude Code)"), Ok(()));
-        let e = version("2.1.340 (Claude Code)").unwrap_err();
-        assert!(e.contains("this is 2.1.340: claude update"), "{e}");
-        assert!(version("").is_err());
-    }
-
-    #[test]
-    fn how_a_run_ended() {
-        let said = r#"{"type":"assistant","session_id":"s1","message":{"content":[{"type":"text","text":"Half way."}]},"parent_tool_use_id":null}"#;
-        let result = |more: &str| {
-            format!("{said}\nnot json\n{{\"type\":\"result\",\"session_id\":\"s1\",\"num_turns\":7,\"total_cost_usd\":0.42,{more}}}\n")
-        };
-        let e = ended(&result(
-            r#""subtype":"success","is_error":false,"result":" Done. ""#,
-        ));
-        let want = Ended {
-            session: Some("s1".into()),
-            ok: true,
-            text: "Done.".into(),
-            turns: Some(7),
-            cost_usd: Some(0.42),
-        };
-        assert_eq!(e, want);
-        let e = ended(&result(r#""subtype":"error_max_turns""#));
-        assert!(!e.ok);
-        assert_eq!(
-            e.text,
-            "Claude Code stopped before it was done: it used its turns (issue.turns).\n\nIts last words:\n\nHalf way."
-        );
-        // Not signed in, or the plan's limit: a result that is an error.
-        let e = ended(&result(
-            r#""subtype":"success","is_error":true,"result":"Not logged in · Please run /login""#,
-        ));
-        assert!(!e.ok && e.text.starts_with("Not logged in"), "{e:?}");
-        // Killed: no result, but its session is known.
-        let e = ended(said);
-        assert_eq!(
-            (e.session.as_deref(), e.ok, e.text.as_str()),
-            (Some("s1"), false, "Half way.")
-        );
     }
 
     #[test]

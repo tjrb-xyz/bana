@@ -253,8 +253,8 @@ not queued twice.
 waits, what is pending) and `queue_build` (a branch, or everything pending). They follow the label's rules: only
 branches `daemon.branches` takes, never a tag. A push needs neither, since it queues itself.
 
-**An issue for Claude.** With `issue.label = claude`, an issue you open and label is work for Claude Code on this
-machine, and a draft pull request comes back: [docs/ISSUES.md](ISSUES.md).
+**An issue for Claude.** An issue you open and label `claude` is work for Claude in Claude Desktop on this machine, and
+a draft pull request comes back: [docs/ISSUES.md](ISSUES.md).
 
 ### Branches that depend on others
 
@@ -654,7 +654,7 @@ In bana.conf, read at `bana add` (`bana settings` shows them):
 | `daemon.label` | `bana` | the label that queues an open pull request's branch, at `daemon.tier` or, as `bana:nightly`, at another ([The queue](#the-queue)); `none`: no label |
 | `daemon.token` | `gh` | the jobs' `GITHUB_TOKEN`: `gh` (the GitHub CLI's token, as `bana ci` gives it) or `none` (empty) |
 | `fix.rounds` | `5` | the rounds a fix may run after round 0 (1 to 100); *More rounds* adds as many again |
-| `issue.label`, `issue.turns`, `issue.budget_usd` | none, `100`, `10` | the label that hands an issue of yours to Claude Code, and its limits ([docs/ISSUES.md](ISSUES.md#settings)) |
+| `issue.label` | `claude` | the label that hands an issue of yours to Claude, in Claude Desktop ([docs/ISSUES.md](ISSUES.md#settings)); `none`: no issues |
 | `fix.token` | `none` | a fix round's `GITHUB_TOKEN`: `none` (empty, and act runs with `--action-offline-mode`) or `gh` |
 
 `act.args` (act options for `bana ci` and the daemon's builds, such as `--reuse`), `act.image` and `act.network` are read from
@@ -699,8 +699,8 @@ machine.
 
 A fix round runs the code Claude wrote the same way, with the same reach as a push, but with no token by
 default: nobody reviews it before it runs. Claude works in its worktree with your own Claude Code permission
-settings. On [an issue you label](ISSUES.md#who-may-ask) it works unattended, so there it gets a sandbox and no
-settings of yours, and only what you wrote yourself.
+settings. On [an issue you label](ISSUES.md#who-may-ask) it works unattended, so there its commands run in a sandbox,
+and it gets only what you wrote yourself.
 
 Logs stay on the machine.
 
@@ -722,6 +722,7 @@ Logs stay on the machine.
 | `~/.bana/<prefix>/act-cache/` | act's actions, and the macOS jobs' copies while they run |
 | `~/.bana/<prefix>/releases/` | each release: `<tag>.json`, `<tag>.log` (what gh said when it was published) and `<tag>.notes.md` (what went on GitHub) |
 | `~/.bana/<prefix>/fix/` | *Fix with Claude* and `bana fix`: each fix's worktree, and beside it `<sha7>.d/` with its brief and `rounds.json` ([FIX.md](FIX.md)); `issue-12` and `issue-12.d/` for [an issue](ISSUES.md) |
+| `~/.bana/issues.d/` | the folder Claude Desktop's scheduled task runs in: bana's MCP server, the settings and hooks of its sessions, and `looked`, when it last looked for an issue ([ISSUES.md](ISSUES.md#how-it-works)) |
 | `~/.bana/<prefix>/state.json` | the queue, the heads seen, each branch's last green commit |
 | `~/.bana/<prefix>/vars` | optional, yours: `KEY=value` lines for `vars.*` |
 | `~/.bana/act.lock` | the lock shared with `bana ci` |

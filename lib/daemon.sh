@@ -442,13 +442,8 @@ d_write_project() { # ROOT
   case $(daemon_conf daemon.supersede) in queued | running) ;; *) die "daemon.supersede: queued or running" ;; esac
   case $(daemon_conf daemon.token) in gh | none) ;; *) die "daemon.token: gh or none" ;; esac
   [[ $(daemon_conf daemon.label) =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "daemon.label: a word (letters, digits, _ and -), or none"
-  # Issues for Claude Code: off until bana.conf names a label.
-  v=$(conf issue.label)
-  [[ -z $v || $v =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "issue.label: a word (letters, digits, _ and -), or none"
-  v=$(conf issue.turns 100)
-  [[ $v =~ ^[1-9][0-9]{0,3}$ ]] || die "issue.turns: a number from 1 to 9999, not '$v'"
-  v=$(conf issue.budget_usd 10)
-  [[ $v =~ ^[0-9]{1,4}(\.[0-9]{1,2})?$ && ! $v =~ ^0+(\.0*)?$ ]] || die "issue.budget_usd: dollars, like 10 or 2.50, not '$v'"
+  # Issues for Claude, in Claude Desktop.
+  [[ $(conf issue.label claude) =~ ^[A-Za-z0-9_][A-Za-z0-9_-]*$ ]] || die "issue.label: a word (letters, digits, _ and -), or none"
   # A fix's rounds (run_jobs): how many, and their GITHUB_TOKEN (none: act runs offline).
   v=$(conf fix.rounds 5)
   if ! [[ $v =~ ^[0-9]+$ ]] || ((v < 1 || v > 100)); then die "fix.rounds: a number from 1 to 100, not '$v'"; fi
@@ -465,11 +460,7 @@ d_write_project() { # ROOT
       v=$(daemon_conf "$k")
       echo "$k =${v:+ $v}"
     done
-    if [[ -n $(conf issue.label) ]]; then
-      echo "issue.label = $(conf issue.label)"
-      echo "issue.turns = $(conf issue.turns 100)"
-      echo "issue.budget_usd = $(conf issue.budget_usd 10)"
-    fi
+    echo "issue.label = $(conf issue.label claude)"
     echo "fix.rounds = $(conf fix.rounds 5)"
     echo "fix.token = $(conf fix.token none)"
     [[ -z $(conf path) ]] || echo "path = $(d_path)"

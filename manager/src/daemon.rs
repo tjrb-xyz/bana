@@ -39,7 +39,7 @@
 //! watcher reads with gh after each fetch and takes off once the build is
 //! queued. [`Daemon::queue_pending`] queues every branch nobody built.
 //!
-//! An issue of the owner's with the label `issue.label` goes to Claude Code,
+//! An issue of the owner's with the label `issue.label` goes to Claude Desktop,
 //! unattended ([`issues`]): one at a time on the machine, beside the queue.
 //!
 //! One daemon serves every project on the machine ([`crate::registry`]):
@@ -96,9 +96,8 @@
 //!   daemon.token      gh (the jobs' GITHUB_TOKEN is gh's), or none (empty)
 //!   daemon.label      bana: the label that queues a pull request's branch, at
 //!                     daemon.tier or, as bana:nightly, another (none: no label)
-//!   issue.label       the label that hands an issue of the owner's to Claude
-//!                     Code ([`crate::issue`]; empty: no label does)
-//!   issue.turns issue.budget_usd   100 and 10: where a run on an issue ends
+//!   issue.label       claude: the label that hands an issue of the owner's to
+//!                     Claude ([`crate::issue`]; none: no label does)
 //!   fix.rounds        5: rounds a fix may run after round 0 (More rounds adds as many)
 //!   fix.token         none (rounds get an empty token and act's offline mode), or gh
 //!   checkout          the owner's checkout (absolute), where Fix with Claude
@@ -167,6 +166,7 @@ use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 mod issues;
+pub use issues::Who;
 
 /// Build directories kept; older ones go after each build. Fix rounds are
 /// not counted.
@@ -218,8 +218,6 @@ pub const PROJECT_KEYS: &[&str] = &[
     "daemon.token",
     "daemon.label",
     "issue.label",
-    "issue.turns",
-    "issue.budget_usd",
     "fix.rounds",
     "fix.token",
     "checkout",
@@ -356,10 +354,8 @@ pub struct Settings {
     pub token: JobToken,
     /// `daemon.label`: the pull request label that queues a build.
     pub label: Option<String>,
-    /// `issue.label`: the label that hands the owner's issue to Claude Code.
+    /// `issue.label`: the label that hands the owner's issue to Claude.
     pub issue_label: Option<String>,
-    /// `issue.turns` and `issue.budget_usd`: where a run ends.
-    pub issue_limits: crate::issue::Limits,
     /// `fix.rounds`: rounds a fix may run after round 0.
     pub fix_rounds: u32,
     /// `fix.token`: the rounds' GITHUB_TOKEN; an empty one also runs act offline.
@@ -387,8 +383,6 @@ pub struct Settings {
     pub home_set: bool,
     pub git: String,
     pub gh: String,
-    /// `claude`: Claude Code, when it is not found by itself.
-    pub claude: Option<String>,
     pub docker: String,
     pub caffeinate: String,
     pub bash: String,
@@ -489,20 +483,10 @@ impl Settings {
             l if valid_tier(l) => Some(l.to_string()),
             _ => return Err(bad("daemon.label", "letters, digits, '_' and '-', or none")),
         };
-        let issue_label = match get("issue.label").unwrap_or("") {
-            "" | "none" => None,
+        let issue_label = match get("issue.label").unwrap_or("claude") {
+            "none" => None,
             l if valid_tier(l) => Some(l.to_string()),
             _ => return Err(bad("issue.label", "letters, digits, '_' and '-', or none")),
-        };
-        let issue_limits = crate::issue::Limits {
-            turns: match get("issue.turns").unwrap_or("100").parse::<u32>() {
-                Ok(n) if (1..=9999).contains(&n) => n,
-                _ => return Err(bad("issue.turns", "a number from 1 to 9999")),
-            },
-            budget_usd: match get("issue.budget_usd").unwrap_or("10") {
-                b if b.parse::<f64>().is_ok_and(|n| n > 0.0 && n < 10_000.0) => b.to_string(),
-                _ => return Err(bad("issue.budget_usd", "dollars, like 10 or 2.50")),
-            },
         };
         let fix_rounds = match get("fix.rounds").unwrap_or("5").parse::<u32>() {
             Ok(n) if (1..=100).contains(&n) => n,
@@ -592,7 +576,6 @@ impl Settings {
             token,
             label,
             issue_label,
-            issue_limits,
             fix_rounds,
             fix_token,
             release_repo,
@@ -613,7 +596,6 @@ impl Settings {
             home_set,
             git: or("git", "git"),
             gh: or("gh", "gh"),
-            claude: get("claude").filter(|c| !c.is_empty()).map(String::from),
             docker: or("docker", "docker"),
             caffeinate: or("caffeinate", "caffeinate"),
             bash: or("bash", "bash"),
@@ -1107,11 +1089,12 @@ struct Shared {
     rounds: tokio::sync::watch::Sender<u64>,
     /// A release's previous release and changes are to be found.
     seed: Notify,
-    /// Wakes the issuer; and stops the Claude Code it runs.
+    /// An issue's work ended: its watch lets go of the turn.
     issues: Notify,
-    issue_stop: Notify,
-    /// Claude Code runs with it, one at a time on the machine; the first to
-    /// wait goes first. An upgrade of bana takes it too.
+    /// One issue's work goes on GitHub at a time.
+    finishing: tokio::sync::Mutex<()>,
+    /// Claude works on an issue with it, one at a time on the machine. An
+    /// upgrade of bana takes it too.
     turn: Arc<Semaphore>,
     /// One package is made at a time ([`Shared::make_package`]).
     packaging: tokio::sync::Mutex<()>,
@@ -1271,7 +1254,7 @@ impl Daemon {
             seed: Notify::new(),
             issues: Notify::new(),
             turn,
-            issue_stop: Notify::new(),
+            finishing: tokio::sync::Mutex::new(()),
             packaging: tokio::sync::Mutex::new(()),
             stop,
             tasks: Mutex::new(Vec::new()),
@@ -1290,7 +1273,6 @@ impl Daemon {
             tokio::spawn(shared.clone().watcher()),
             tokio::spawn(shared.clone().poster()),
             tokio::spawn(shared.clone().seeder()),
-            tokio::spawn(shared.clone().issuer()),
         ];
         *shared.tasks.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
         Ok(Self(shared))
@@ -2170,9 +2152,8 @@ impl Daemon {
             v["state"] = json!(st.state);
             v["changed_since_last_round"] = json!(st.changed_since_last_round);
             v["brief"] = json!(read("brief.md"));
-            // An issue's session is already there to open (Daemon::open_issue).
-            let link = !prompt.is_empty() && f.origin != fix::ISSUE;
-            v["link"] = json!(link.then(|| fix::link(&f.worktree, &prompt)));
+            // An issue's has none: its session is in Claude Desktop.
+            v["link"] = json!((!prompt.is_empty()).then(|| fix::link(&f.worktree, &prompt)));
             v["dir"] = json!(state);
             Ok(v)
         })
@@ -3999,8 +3980,7 @@ impl Shared {
         let mut stop = self.stop.subscribe();
         // When the labels were last listed: only what changed since is asked for.
         let mut listed = None;
-        // The issues left as they are, and when each last changed.
-        let mut refused = BTreeMap::new();
+        let mut seen = issues::Seen::default();
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
@@ -4028,7 +4008,7 @@ impl Shared {
             // A pause leaves the issues with their label.
             if let (Some(label), false) = (&self.settings.issue_label, self.paused_flag().exists())
             {
-                let done = self.take_issues(label, &mut refused).await;
+                let done = self.take_issues(label, &mut seen).await;
                 said.extend(done.err().map(|e| format!("issues: {e}")));
             }
             let said = (!said.is_empty()).then(|| said.join("; "));

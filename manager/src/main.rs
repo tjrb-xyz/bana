@@ -70,12 +70,21 @@
 //! the fix loop's tools, in the fix worktree it runs in. `--config` prints the
 //! --mcp-config JSON that starts it instead.
 //!
+//!   bana-manager mcp --home ~/.bana
+//!   bana-manager issue-hook --home ~/.bana
+//!
+//! in bana's folder for Claude Desktop, ~/.bana/issues.d (bana_manager::desk),
+//! where Claude works on the owner's GitHub issues: the MCP server, whose
+//! next_issue gives the session one, and Claude Code's hook, which reads the
+//! event's JSON on stdin and prints what bana answers.
+//!
 //!   bana-manager version
 //!
 //! prints its version (bana's), as a release's bin/bana checks it.
 
 use bana_manager::actlog::{Status, StatusState};
 use bana_manager::daemon::{post_status, Machine, MACHINE_DIR};
+use bana_manager::desk;
 use bana_manager::guard::Access;
 use bana_manager::registry::Registry;
 use bana_manager::server::{daemon_router, health_at, router, Manager, Tools};
@@ -89,7 +98,7 @@ use tokio::sync::Notify;
 
 fn usage() -> ! {
     eprintln!(
-        "usage: bana-manager --script PATH --repo OWNER/REPO [--port N] [--workflow FILE] [--tiers A,B] [--tier-input NAME] [--gh PATH] [--token T]\n       bana-manager daemon --home DIR [--no-tray]\n       bana-manager results (--json FILE | --text FILE|-)\n       bana-manager report (--build DIR | --text FILE|- [--env FILE]) [--conf FILE] [--repo OWNER/REPO] [--machine NAME] [--json]\n       bana-manager fix prepare --dir DIR --checkout DIR (--build N | --run | --log FILE|- [--sha S] [--ref R] [--tier T]) [--repo OWNER/REPO] [--workflow FILE] [--bana CMD] [--recheck] [--headless]\n       bana-manager fix brief --dir DIR [FIX]\n       bana-manager fix status --dir DIR [FIX]\n       bana-manager fix gate --dir DIR\n       bana-manager fix push --dir DIR FIX\n       bana-manager fix drop --dir DIR FIX [--force] [--delete-branch]\n       bana-manager fix result FILE\n       bana-manager mcp --dir DIR [--config]\n       bana-manager version"
+        "usage: bana-manager --script PATH --repo OWNER/REPO [--port N] [--workflow FILE] [--tiers A,B] [--tier-input NAME] [--gh PATH] [--token T]\n       bana-manager daemon --home DIR [--no-tray]\n       bana-manager results (--json FILE | --text FILE|-)\n       bana-manager report (--build DIR | --text FILE|- [--env FILE]) [--conf FILE] [--repo OWNER/REPO] [--machine NAME] [--json]\n       bana-manager fix prepare --dir DIR --checkout DIR (--build N | --run | --log FILE|- [--sha S] [--ref R] [--tier T]) [--repo OWNER/REPO] [--workflow FILE] [--bana CMD] [--recheck] [--headless]\n       bana-manager fix brief --dir DIR [FIX]\n       bana-manager fix status --dir DIR [FIX]\n       bana-manager fix gate --dir DIR\n       bana-manager fix push --dir DIR FIX\n       bana-manager fix drop --dir DIR FIX [--force] [--delete-branch]\n       bana-manager fix result FILE\n       bana-manager mcp --dir DIR [--config]\n       bana-manager mcp --home DIR\n       bana-manager issue-hook --home DIR\n       bana-manager version"
     );
     std::process::exit(2)
 }
@@ -170,6 +179,11 @@ fn main() {
     if args.peek().is_some_and(|a| a == "mcp") {
         args.next();
         mcp(args);
+        return;
+    }
+    if args.peek().is_some_and(|a| a == "issue-hook") {
+        args.next();
+        issue_hook(args);
         return;
     }
     let daemon_mode = args.peek().is_some_and(|a| a == "daemon");
@@ -614,15 +628,27 @@ fn pretty<T: serde::Serialize>(v: &T) -> String {
 /// `mcp`: bana's MCP server on stdin and stdout, for the fix whose worktree
 /// this runs in, until stdin ends; `--config` prints how to start it.
 fn mcp(mut args: impl Iterator<Item = String>) {
-    let (mut dir, mut config) = (None, false);
+    let (mut dir, mut home, mut config) = (None, None, false);
     while let Some(a) = args.next() {
         match a.as_str() {
             "--dir" => dir = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
+            "--home" => home = Some(PathBuf::from(args.next().unwrap_or_else(|| usage()))),
             "--config" => config = true,
             _ => usage(),
         }
     }
-    let Some(dir) = dir else { usage() };
+    let serve = |server: bana_manager::mcp::Server| {
+        if let Err(e) = server.serve(std::io::stdin().lock(), std::io::stdout()) {
+            eprintln!("bana mcp: {e}");
+        }
+    };
+    if let (Some(home), None, false) = (&home, &dir, config) {
+        let session = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
+        return serve(bana_manager::mcp::Server::at_desk(home, &session));
+    }
+    let (Some(dir), None) = (dir, home) else {
+        usage()
+    };
     let dir = std::path::absolute(&dir).unwrap_or(dir);
     if config {
         let exe = std::env::current_exe()
@@ -632,9 +658,24 @@ fn mcp(mut args: impl Iterator<Item = String>) {
         return;
     }
     let cwd = std::env::current_dir().unwrap_or_else(|e| fail(&format!("the directory: {e}")));
-    let server = bana_manager::mcp::Server::new(&dir, &cwd);
-    if let Err(e) = server.serve(std::io::stdin().lock(), std::io::stdout()) {
-        eprintln!("bana mcp: {e}");
+    serve(bana_manager::mcp::Server::new(&dir, &cwd));
+}
+
+/// `issue-hook`: Claude Code's hooks in bana's folder for Claude Desktop. What
+/// it cannot read, it leaves alone.
+fn issue_hook(mut args: impl Iterator<Item = String>) {
+    let (Some("--home"), Some(home), None) = (args.next().as_deref(), args.next(), args.next())
+    else {
+        usage()
+    };
+    let home = PathBuf::from(home);
+    let mut input = Vec::new();
+    let _ = std::io::stdin().take(16 << 20).read_to_end(&mut input);
+    let event = serde_json::from_slice(&input).unwrap_or_default();
+    let link = desk::daemon(&home);
+    let ask = |path: &str, body: &serde_json::Value| desk::ask(&link, path, body);
+    if let Some(v) = desk::hook(&home, &event, &ask) {
+        println!("{v}");
     }
 }
 

@@ -10,11 +10,14 @@ branch it depends on has passed, or is merged.
 | Branch | Depends on | Work |
 |---|---|---|
 | `claude/project-thread-on2jv6` | none | [PR 15](https://github.com/tjrb-xyz/bana/pull/15): every green build offers what its jobs made to download. Checks pass, ready to merge. |
+| `claude/project-thread-1vedtm` | none | [PR 17](https://github.com/tjrb-xyz/bana/pull/17): a labelled issue is worked on in Claude Desktop, through a scheduled task there, in place of `claude -p`. |
 
 ## Notes
 
 - 2026-12-29: PR 15 already has PR 14 (this file, and builds that wait for their dependencies) merged in, so it can go
   to `main` by itself.
+- 2026-12-29: PR 15 and PR 17 both change `daemon.rs` and `page.html`; they merge
+  without conflicts, in either order.
 
 ## How to keep it
 
