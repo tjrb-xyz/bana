@@ -1,7 +1,8 @@
 #!/bin/sh
 # Stand-in GitHub CLI: signed in when FAKE_GH=1 (FAKE_GH_SCOPES: its token's); tokens,
 # labels, the runner list and the user; release download TAG -R REPO -p NAME -D DIR from
-# FAKE_RELEASES/TAG (install.sh's tests); release list prints FAKE_RELEASE_LIST (default []).
+# FAKE_RELEASES/TAG (install.sh's tests), or with FAKE_GH_EXPIRED=1 refused, as by GitHub when
+# the sign-in ran out (auth token still prints it); release list prints FAKE_RELEASE_LIST (default []).
 # With FAKE_RELEASE_STORE (a directory, one per tag: draft, prerelease, assets, notes (the
 # body), digests (NAME sha256:HEX lines), argv: one argument a line), release list, view,
 # create and delete keep releases there,
@@ -453,6 +454,7 @@ case "$*" in
 *"-X PUT"*labels*) echo '{}' ;;
 *"-X DELETE"*) ;;
 "release download "*)
+  [ -z "${FAKE_GH_EXPIRED:-}" ] || { echo "HTTP 401: Bad credentials (https://api.github.com/graphql)" >&2; exit 1; }
   tag=$3; shift 3; p='' d=.
   while [ $# -gt 0 ]; do case $1 in -R) shift ;; -p) p=$2; shift ;; -D) d=$2; shift ;; esac; shift; done
   [ -f "$FAKE_RELEASES/$tag/$p" ] || { echo "no assets match the file pattern" >&2; exit 1; }

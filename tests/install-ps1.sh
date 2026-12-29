@@ -126,6 +126,12 @@ check "Invoke-WebRequest download (a public release, or a mirror)" env INSTALL_U
 check "... installed" test -f "$d/v1.0.0/bin/exampled.cmd"
 fails_with "a release it cannot reach" env INSTALL_URL=http://127.0.0.1:18080/nothing "$PWSH" -NoProfile -NonInteractive -File "$T/releases/v1.1.0/install.ps1" >"$T/out" 2>&1
 check "... may be private: gh auth login" grep -q "may be private" "$T/out"
+# gh's sign-in ran out: it goes on without gh (the release is nowhere here, so that fails too).
+export FAKE_GH=1 FAKE_GH_EXPIRED=1
+fails_with "gh fails, and there is no such public release" env HTTPS_PROXY=http://127.0.0.1:1 "$PWSH" -NoProfile -NonInteractive -File "$T/releases/v1.1.0/install.ps1" >"$T/out" 2>&1
+check "... tried without gh" grep -q "gh could not download .*: trying without it" "$T/out"
+check "... then says it may be private" grep -q "may be private" "$T/out"
+unset FAKE_GH_EXPIRED
 # irm | iex: no parameters; INSTALL_* from the environment.
 export FAKE_GH=1 INSTALL_YES=1
 "$PWSH" -NoLogo -NoProfile -NonInteractive -Command "Get-Content -Raw '$T/releases/v1.1.0/install.ps1' | Invoke-Expression" >"$T/out" 2>&1

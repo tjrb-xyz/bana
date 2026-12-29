@@ -177,7 +177,9 @@ jobs:
           bana=$PWD/bin/bana
           T=$(cd "$(mktemp -d)" && pwd -P)
           export HOME=$T/home BANA_HOME=$T/home/.bana
-          mkdir -p "$HOME" "$T/bin"
+          mkdir -p "$BANA_HOME" "$T/bin"
+          # The release's daemon must not update itself to GitHub's newest release meanwhile.
+          touch "$BANA_HOME/.no-upgrade-check"
           ln -s "$PWD/tests/stand-ins/gh" "$T/bin/gh"
           ln -s "$PWD/tests/stand-ins/act" "$T/bin/act"
           # shellcheck disable=SC2016 # the stub's own $1
