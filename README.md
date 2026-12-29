@@ -87,7 +87,9 @@ matching `daemon.tags` (none by default), and not a head commit with `[skip ci]`
 markers. The rules come from the install, not from the pushed commit. A commit already built at that tier does
 not run again, unless a tag names it: a tag's build is its release ([Releases](#releases)). A branch keeps one queued build, and a newer push replaces it; a running build finishes.
 
-**A green build's files.** What a green build's jobs upload with `actions/upload-artifact@v4` becomes its files,
+**A green build's files.** Every green build offers what its jobs made to download on the page, with nothing to set
+up: programs, packages, Mac apps and web apps ([what bana keeps](docs/DAEMON.md#a-builds-files)). For files you
+can release or install with `bana install`, upload them: what a green build's jobs upload with `actions/upload-artifact@v4` becomes its files,
 in `~/.bana/<prefix>/builds/<id>/dist/`: each zip is checked against the digest its upload step printed, then
 unpacked, and a `NAME.sha256` beside a file must match it. When they include archives
 (`NAME-...-linux-x64.tar.gz`, [below](#the-projects-installer)), bana compiles the project's installer beside

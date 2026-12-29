@@ -164,9 +164,11 @@ act_main() {
   # Neither reaches act's jobs: a job's own bana works on the job's checkout.
   locked=${BANA_ACT_LOCKED:-}
   round_conf=${BANA_ROUND_CONF:-}
-  unset BANA_PROJECT_ROOT BANA_ACT_LOCKED BANA_ROUND_CONF
   wf=$root/.github/workflows/$(conf workflow ci.yml)
   [[ -f $wf ]] || die "No workflow $wf (bana.conf: workflow)"
+  # The daemon's copy of it, with bana's step in each job (manager/src/outputs.rs).
+  [[ -z ${BANA_BUILD_WORKFLOW:-} ]] || wf=$BANA_BUILD_WORKFLOW
+  unset BANA_PROJECT_ROOT BANA_ACT_LOCKED BANA_ROUND_CONF BANA_BUILD_WORKFLOW
   if [[ -n $list ]]; then
     exec act -l -C "$root" -W "$wf"
   fi
@@ -330,7 +332,7 @@ act_sd() {
   [[ -z $sd_art || $sd_art == /* ]] || sd_art=$here/$sd_art
   if [[ $locked == 1 ]]; then
     for a in ${pass[@]+"${pass[@]}"}; do
-      case $a in "--container-options=--label xyz.tjrb.bana="*) v=${a#*xyz.tjrb.bana=} ;; *) continue ;; esac
+      case $a in "--container-options=--label xyz.tjrb.bana="*) v=${a#*xyz.tjrb.bana=} v=${v%% *} ;; *) continue ;; esac
       [[ ! $v =~ ^[a-z0-9-]+$ ]] || sd_label=$v
     done
     sd_log=$here/systemd.log
