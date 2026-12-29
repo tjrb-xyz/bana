@@ -2264,6 +2264,7 @@ daemon.timeout = 120
 daemon.supersede = queued
 daemon.token = gh
 daemon.label = bana
+issue.label = claude
 fix.rounds = 5
 fix.token = none
 path = $HOME/.cargo/bin:$PATH
