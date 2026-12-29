@@ -5167,14 +5167,15 @@ impl Shared {
             .output();
         let same = match tokio::time::timeout(Duration::from_secs(60), list).await {
             Ok(Ok(o)) => {
-                // act lists a stage's jobs in any order.
-                let sorted = |text: &str| {
-                    let mut l: Vec<String> = text.lines().map(String::from).collect();
+                // The jobs alone: act lists a stage's in any order, and may say
+                // more (an empty line, once, with a notice of a newer act).
+                let jobs = |text: &str| {
+                    let mut l = actlog::parse_list(text);
                     l.sort();
                     l
                 };
                 let was = std::fs::read_to_string(dir.join("jobs.txt")).unwrap_or_default();
-                o.status.success() && sorted(&was) == sorted(&String::from_utf8_lossy(&o.stdout))
+                o.status.success() && jobs(&was) == jobs(&String::from_utf8_lossy(&o.stdout))
             }
             _ => false,
         };
@@ -6457,6 +6458,8 @@ shift
 f=$(cat "$BANA_PROJECT_ROOT/fixture")
 if [[ $1 == --list ]]; then
   grep -v '^time=' "$fx/$f.list"
+  # act's notice of a newer version leaves an empty line, the first time only.
+  [[ -n ${BANA_BUILD_WORKFLOW:-} ]] || echo
   grep '^time=' "$fx/$f.list" >&2
   exit 0
 fi
