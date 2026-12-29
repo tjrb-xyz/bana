@@ -846,6 +846,16 @@ install.bins = demo
 install.hook = hook.sh
 install.env.WID_LOG_DIR = ~/wid-logs
 EOF
+if [[ $docker_mode != 1 ]]; then
+  # bana ci fetches a workflow's actions before its jobs use them, by act's dry run, which needs
+  # a Docker that answers (bana asks for one). Here none does: act fetches this one in a step
+  # that does not run, and two jobs' first use of it is no race. Without a token, as the
+  # daemon's act (daemon.token = none): act would ask the gh stand-in for one.
+  printf 'on: workflow_dispatch\njobs:\n  fetch:\n    runs-on: wid-linux\n    steps:\n      - if: false\n        uses: actions/upload-artifact@v4\n' >"$T/fetch.yml"
+  act workflow_dispatch -W "$T/fetch.yml" -P wid-linux=-self-hosted -s GITHUB_TOKEN= \
+    --action-cache-path "$d/act-cache" \
+    </dev/null >"$T/fetch.log" 2>&1 || cat "$T/fetch.log"
+fi
 g=$(push pass "packages")
 until_ok 900 "build of $g" finished "$g"
 until_ok 60 "the daemon idle" idle
@@ -856,8 +866,11 @@ label=quick-${g:0:10}
 pos=linux && [[ $os == Darwin ]] && pos=macos
 cpu=x64 && [[ $(uname -m) == arm64 || $(uname -m) == aarch64 ]] && cpu=arm64
 names() { find "$1" -mindepth 1 -maxdepth 1 2>/dev/null | sed 's|.*/||' | LC_ALL=C sort | tr '\n' ' '; }
-echo "   build #$id: $(state_of "$g"), files: $(names "$dist")"
+echo "   build #$id: $(state_of "$g") ($(builds_of "$g" | tail -n 1 | cut -d'|' -f5)), files: $(names "$dist")"
+[[ $(state_of "$g") == success ]] || tail -n 40 "$d/builds/$id/report.md"
 check "files: the build passed" same "$(state_of "$g")" success
+check "files: no checkout brings back the .gitignore of the action both jobs use" same \
+  "$(git -C "$d/act-cache/actions-upload-artifact@v4" ls-files -v .gitignore)" "S .gitignore"
 check "files: its dist: both archives, the installer and SHA256SUMS" same "$(names "$dist")" \
   "SHA256SUMS demo-$pos-arm64.tar.gz demo-$pos-x64.tar.gz install.sh "
 check "files: SHA256SUMS holds for them" bash -c "cd '$dist' && sha256sum -c --quiet SHA256SUMS"

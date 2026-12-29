@@ -17,6 +17,7 @@
 #   bana queue [add [BRANCH] [TIER] | pending | all | clear]   what runs and waits, first in, first
 #                            out across the projects; add a branch, list the branches nobody built,
 #                            or queue them all (bana queue help)
+#   (an issue you label for Claude on GitHub is worked on here too: issue.label, docs/ISSUES.md)
 #   bana release VERSION [BUILD]   a release from a build that passed: a package with its files,
 #                            README and CHANGELOG, to read and publish on GitHub from bana's page
 #   bana split [on | off | plan | check | ci github|local | logs private|public ...]   the project's
@@ -26,7 +27,7 @@
 #   bana ci [TIER] [-j JOB] [-v] [--x64] [--list] [--event FILE]   the workflow's jobs here (bana ci --help);
 #                            act's output stays in ~/.bana/<prefix>/ci/last.log, for bana fix
 #   bana fix [BUILD | last | --log FILE|-] [--open | --headless]   a failed run to Claude Code, on a branch
-#                            of its own in a worktree (bana fix help: brief, list, push, drop)
+#                            of its own in a worktree (bana fix help: brief, list, open, push, drop)
 #   bana report [BUILD | last | --log FILE|-] [--json]   the CI report (Markdown): a daemon build's,
 #                            the last bana ci's (the newer by default), or act's output from
 #                            elsewhere; checks and tests per standard (bana.conf's report.* keys)
@@ -307,7 +308,8 @@ settings() {
   for k in repo prefix labels vm vm_x64 linux_user packages.linux path hook.mac hook.linux \
     runner_version workflow tiers tier_input act.image act.network act.args act.docker_config ci.log keep keep_max_gb \
     daemon.branches daemon.tags daemon.tier daemon.tag_tier daemon.poll daemon.timeout \
-    daemon.supersede daemon.token daemon.label fix.rounds fix.token fix.allow fix.turns fix.budget_usd \
+    daemon.supersede daemon.token daemon.label issue.label issue.turns issue.budget_usd \
+    fix.rounds fix.token fix.allow fix.turns fix.budget_usd \
     install.name install.bins install.hook install.hook_ps1 install.prefix install.bin install.config \
     release.files release.readme release.platforms release.repo split.repo split.ci split.logs tart_name; do
     case $k in
@@ -324,6 +326,9 @@ settings() {
     ci.log) v=$(conf ci.log yes) ;;
     keep_max_gb) v=$(conf keep_max_gb 0) ;;
     daemon.*) v=$(daemon_conf "$k") ;;
+    issue.label) v=$(conf "$k" none) ;;
+    issue.turns) v=$(conf "$k" 100) ;;
+    issue.budget_usd) v=$(conf "$k" 10) ;;
     fix.rounds) v=$(conf "$k" 5) ;;
     fix.token) v=$(conf "$k" none) ;;
     fix.turns) v=$(conf "$k" 60) ;;

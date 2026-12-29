@@ -23,7 +23,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
 
 /// How often the files are read again, without a poke.
@@ -61,6 +61,9 @@ pub struct Registry {
     /// The machine's one build slot: the runner has it from picking a build to
     /// its end, and an upgrade while it runs.
     slot: tokio::sync::Mutex<()>,
+    /// The machine's one Claude Code at a time, on an issue; an upgrade has it
+    /// too, before the slot, as Claude's own rounds need builds.
+    turn: Arc<Semaphore>,
 }
 
 /// A prefix, as bana.conf takes it: `^[a-z0-9][a-z0-9-]*$`.
@@ -89,6 +92,7 @@ impl Registry {
             latest: Mutex::new(None),
             note: Mutex::new(None),
             slot: tokio::sync::Mutex::new(()),
+            turn: Arc::new(Semaphore::new(1)),
         }
     }
 
@@ -309,7 +313,10 @@ impl Registry {
         said: Option<&str>,
     ) -> Entry {
         let daemon = match Settings::load(&self.home, prefix) {
-            Ok(s) => Daemon::start_in(s, self.run.clone(), self.changed.clone(), first_poll).await,
+            Ok(s) => {
+                let (run, changed) = (self.run.clone(), self.changed.clone());
+                Daemon::start_in(s, run, changed, self.turn.clone(), first_poll).await
+            }
             Err(e) => Err(e),
         };
         match &daemon {
@@ -548,11 +555,20 @@ impl Registry {
         }
     }
 
-    /// Installs `tag` between two builds: takes the build slot (the queue
-    /// waits, on disk), then runs `bana upgrade`, which restarts this daemon.
+    /// Installs `tag` between two builds, and not while Claude Code works on an
+    /// issue: takes the build slot (the queue waits, on disk), then runs `bana upgrade`, which restarts this daemon.
     /// Why, when it did not; None when the owner turned it off meanwhile.
     async fn upgrade(&self, tag: &str) -> Option<String> {
         let command = self.machine.command.as_deref()?;
+        let _turn = match self.turn.try_acquire() {
+            Ok(turn) => turn,
+            Err(_) => {
+                self.set_note(Some(
+                    "it installs itself once Claude is done with the issue it works on",
+                ));
+                self.turn.acquire().await.ok()?
+            }
+        };
         self.set_note(Some("it installs itself once the build that runs ends"));
         let _slot = self.slot.lock().await;
         while self.daemons().iter().any(|(_, d)| d.publishing()) {
@@ -868,12 +884,19 @@ echo "end $BANA_BUILD" >>"$ctl/order"
         until("the first build", || d.running().is_some()).await;
 
         std::fs::write(h.ctl.join("holdup"), "").unwrap();
+        // Claude works on an issue: its rounds still build, so it goes first.
+        let claude = r.turn.clone().acquire_owned().await.unwrap();
         let up = tokio::spawn({
             let r = r.clone();
             async move { r.upgrade("v9.9.9").await }
         });
         until("the upgrade to wait", || r.latest_note().is_some()).await;
-        assert!(r.latest_note().unwrap().contains("once the build"));
+        assert!(r.latest_note().unwrap().contains("once Claude"));
+        drop(claude);
+        until("the upgrade to wait for the build", || {
+            r.latest_note().unwrap().contains("once the build")
+        })
+        .await;
         h.hold(false);
         assert_eq!(finished(&d, 1).await.build.state, BuildState::Success);
         until("the upgrade", || {

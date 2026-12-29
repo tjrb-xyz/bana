@@ -39,6 +39,9 @@
 //! watcher reads with gh after each fetch and takes off once the build is
 //! queued. [`Daemon::queue_pending`] queues every branch nobody built.
 //!
+//! An issue of the owner's with the label `issue.label` goes to Claude Code,
+//! unattended ([`issues`]): one at a time on the machine, beside the queue.
+//!
 //! One daemon serves every project on the machine ([`crate::registry`]):
 //! each project added is one [`Daemon`], in `~/.bana/<prefix>`, and one
 //! runner runs their builds, one at a time.
@@ -63,6 +66,7 @@
 //! - `fix/`: the fixes Fix with Claude made in the owner's checkout
 //!   ([`crate::fix`]): `<sha7>/`, the worktree, and `<sha7>.d/`, where the
 //!   daemon keeps `rounds.json`.
+//!   An issue handed to Claude ([`crate::issue`]) is one too, `issue-<n>`.
 //! - `releases/`: `<tag>.json`, a release made from a build
 //!   ([`crate::release`]); `<tag>.log`, what gh said when it was published,
 //!   and `<tag>.notes.md`, what went on GitHub.
@@ -92,6 +96,9 @@
 //!   daemon.token      gh (the jobs' GITHUB_TOKEN is gh's), or none (empty)
 //!   daemon.label      bana: the label that queues a pull request's branch, at
 //!                     daemon.tier or, as bana:nightly, another (none: no label)
+//!   issue.label       the label that hands an issue of the owner's to Claude
+//!                     Code ([`crate::issue`]; empty: no label does)
+//!   issue.turns issue.budget_usd   100 and 10: where a run on an issue ends
 //!   fix.rounds        5: rounds a fix may run after round 0 (More rounds adds as many)
 //!   fix.token         none (rounds get an empty token and act's offline mode), or gh
 //!   checkout          the owner's checkout (absolute), where Fix with Claude
@@ -119,6 +126,8 @@
 //!   tray              yes or no: the menu bar (yes on macOS)
 //!   home              bana's home, where act.lock is (${BANA_HOME:-$HOME/.bana})
 //!   git gh docker caffeinate bash   the programs (default: found on path)
+//!   claude            Claude Code, when it is neither on path nor where its
+//!                     installers put it
 //!   script            the bin/bana builds run (daemon.d/bin/bana)
 //!   bana_commit       the bana commit the snapshot is of, for a fix's brief
 //!   command           a release's `bana` command: the daemon updates itself
@@ -153,8 +162,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, Notify, Semaphore};
 use tokio::task::JoinHandle;
+
+mod issues;
 
 /// Build directories kept; older ones go after each build. Fix rounds are
 /// not counted.
@@ -205,6 +216,9 @@ pub const PROJECT_KEYS: &[&str] = &[
     "daemon.supersede",
     "daemon.token",
     "daemon.label",
+    "issue.label",
+    "issue.turns",
+    "issue.budget_usd",
     "fix.rounds",
     "fix.token",
     "checkout",
@@ -227,6 +241,7 @@ pub const MACHINE_KEYS: &[&str] = &[
     "home",
     "git",
     "gh",
+    "claude",
     "docker",
     "caffeinate",
     "bash",
@@ -340,6 +355,10 @@ pub struct Settings {
     pub token: JobToken,
     /// `daemon.label`: the pull request label that queues a build.
     pub label: Option<String>,
+    /// `issue.label`: the label that hands the owner's issue to Claude Code.
+    pub issue_label: Option<String>,
+    /// `issue.turns` and `issue.budget_usd`: where a run ends.
+    pub issue_limits: crate::issue::Limits,
     /// `fix.rounds`: rounds a fix may run after round 0.
     pub fix_rounds: u32,
     /// `fix.token`: the rounds' GITHUB_TOKEN; an empty one also runs act offline.
@@ -367,6 +386,8 @@ pub struct Settings {
     pub home_set: bool,
     pub git: String,
     pub gh: String,
+    /// `claude`: Claude Code, when it is not found by itself.
+    pub claude: Option<String>,
     pub docker: String,
     pub caffeinate: String,
     pub bash: String,
@@ -467,6 +488,21 @@ impl Settings {
             l if valid_tier(l) => Some(l.to_string()),
             _ => return Err(bad("daemon.label", "letters, digits, '_' and '-', or none")),
         };
+        let issue_label = match get("issue.label").unwrap_or("") {
+            "" | "none" => None,
+            l if valid_tier(l) => Some(l.to_string()),
+            _ => return Err(bad("issue.label", "letters, digits, '_' and '-', or none")),
+        };
+        let issue_limits = crate::issue::Limits {
+            turns: match get("issue.turns").unwrap_or("100").parse::<u32>() {
+                Ok(n) if (1..=9999).contains(&n) => n,
+                _ => return Err(bad("issue.turns", "a number from 1 to 9999")),
+            },
+            budget_usd: match get("issue.budget_usd").unwrap_or("10") {
+                b if b.parse::<f64>().is_ok_and(|n| n > 0.0 && n < 10_000.0) => b.to_string(),
+                _ => return Err(bad("issue.budget_usd", "dollars, like 10 or 2.50")),
+            },
+        };
         let fix_rounds = match get("fix.rounds").unwrap_or("5").parse::<u32>() {
             Ok(n) if (1..=100).contains(&n) => n,
             _ => return Err(bad("fix.rounds", "a number from 1 to 100")),
@@ -554,6 +590,8 @@ impl Settings {
             timeout,
             token,
             label,
+            issue_label,
+            issue_limits,
             fix_rounds,
             fix_token,
             release_repo,
@@ -574,6 +612,7 @@ impl Settings {
             home_set,
             git: or("git", "git"),
             gh: or("gh", "gh"),
+            claude: get("claude").filter(|c| !c.is_empty()).map(String::from),
             docker: or("docker", "docker"),
             caffeinate: or("caffeinate", "caffeinate"),
             bash: or("bash", "bash"),
@@ -1062,6 +1101,12 @@ struct Shared {
     rounds: tokio::sync::watch::Sender<u64>,
     /// A release's previous release and changes are to be found.
     seed: Notify,
+    /// Wakes the issuer; and stops the Claude Code it runs.
+    issues: Notify,
+    issue_stop: Notify,
+    /// Claude Code runs with it, one at a time on the machine; the first to
+    /// wait goes first. An upgrade of bana takes it too.
+    turn: Arc<Semaphore>,
     /// One package is made at a time ([`Shared::make_package`]).
     packaging: tokio::sync::Mutex<()>,
     stop: tokio::sync::watch::Sender<bool>,
@@ -1082,6 +1127,7 @@ impl Daemon {
             settings,
             Arc::new(Notify::new()),
             tokio::sync::watch::Sender::new(0),
+            Arc::new(Semaphore::new(1)),
             Duration::ZERO,
         )
         .await?;
@@ -1095,11 +1141,13 @@ impl Daemon {
 
     /// As [`Self::start`], but with no runner of its own: the registry's
     /// runs its builds ([`Self::next_build`]), and `run` wakes it. `changed`
-    /// counts its summaries; its first fetch waits `first_poll`.
+    /// counts its summaries; `turn` is the machine's one Claude Code at a time;
+    /// its first fetch waits `first_poll`.
     pub async fn start_in(
         settings: Settings,
         run: Arc<Notify>,
         changed: tokio::sync::watch::Sender<u64>,
+        turn: Arc<Semaphore>,
         first_poll: Duration,
     ) -> Result<Self, String> {
         let dir = settings.dir.clone();
@@ -1213,12 +1261,16 @@ impl Daemon {
             post_now: Notify::new(),
             rounds: tokio::sync::watch::Sender::new(0),
             seed: Notify::new(),
+            issues: Notify::new(),
+            turn,
+            issue_stop: Notify::new(),
             packaging: tokio::sync::Mutex::new(()),
             stop,
             tasks: Mutex::new(Vec::new()),
             claimed: Mutex::new(Some(claimed)),
         });
         shared.recover().await;
+        shared.recover_issues().await;
         {
             let inner = shared.lock();
             shared.publish(&inner);
@@ -1228,6 +1280,7 @@ impl Daemon {
             tokio::spawn(shared.clone().watcher()),
             tokio::spawn(shared.clone().poster()),
             tokio::spawn(shared.clone().seeder()),
+            tokio::spawn(shared.clone().issuer()),
         ];
         *shared.tasks.lock().unwrap_or_else(|e| e.into_inner()) = tasks;
         Ok(Self(shared))
@@ -2107,7 +2160,9 @@ impl Daemon {
             v["state"] = json!(st.state);
             v["changed_since_last_round"] = json!(st.changed_since_last_round);
             v["brief"] = json!(read("brief.md"));
-            v["link"] = json!((!prompt.is_empty()).then(|| fix::link(&f.worktree, &prompt)));
+            // An issue's session is already there to open (Daemon::open_issue).
+            let link = !prompt.is_empty() && f.origin != fix::ISSUE;
+            v["link"] = json!(link.then(|| fix::link(&f.worktree, &prompt)));
             v["dir"] = json!(state);
             Ok(v)
         })
@@ -2209,7 +2264,7 @@ impl Daemon {
             .map_err(RoundError::Failed)?;
         if !o.status.success() {
             return Err(RoundError::refused(format!(
-                "{short} does not build on the failing commit {}",
+                "{short} does not build on the commit fix {} started at",
                 f.fix
             )));
         }
@@ -3931,6 +3986,8 @@ impl Shared {
         let mut stop = self.stop.subscribe();
         // When the labels were last listed: only what changed since is asked for.
         let mut listed = None;
+        // The issues left as they are, and when each last changed.
+        let mut refused = BTreeMap::new();
         loop {
             tokio::select! {
                 _ = tick.tick() => {}
@@ -3944,20 +4001,31 @@ impl Shared {
                 (inner.polling, inner.polls) = (false, inner.polls + 1);
                 inner.watcher.fetch_error.is_none() && !inner.stopping
             };
-            if let (Some(label), true) = (&self.settings.label, fetched) {
+            if !fetched {
+                continue;
+            }
+            let mut said = Vec::new();
+            if let Some(label) = &self.settings.label {
                 let at = now();
-                let done = self.take_labels(label, listed).await;
-                if done.is_ok() {
-                    listed = Some(at);
+                match self.take_labels(label, listed).await {
+                    Ok(()) => listed = Some(at),
+                    Err(e) => said.push(e),
                 }
-                let mut inner = self.lock();
-                if inner.watcher.label_error != done.clone().err() {
-                    if let Err(e) = &done {
-                        eprintln!("bana daemon: {}: labels: {e}", self.settings.prefix);
-                    }
-                    inner.watcher.label_error = done.err();
-                    self.publish(&inner);
+            }
+            // A pause leaves the issues with their label.
+            if let (Some(label), false) = (&self.settings.issue_label, self.paused_flag().exists())
+            {
+                let done = self.take_issues(label, &mut refused).await;
+                said.extend(done.err().map(|e| format!("issues: {e}")));
+            }
+            let said = (!said.is_empty()).then(|| said.join("; "));
+            let mut inner = self.lock();
+            if inner.watcher.label_error != said {
+                if let Some(e) = &said {
+                    eprintln!("bana daemon: {}: labels: {e}", self.settings.prefix);
                 }
+                inner.watcher.label_error = said;
+                self.publish(&inner);
             }
         }
     }
@@ -4724,7 +4792,7 @@ impl Shared {
         if !tier.is_empty() {
             cmd.arg(&tier);
         }
-        if let Some(job) = &job {
+        if let Some(job) = job.as_deref().filter(|j| *j != rounds::ALL) {
             cmd.args(["-j", job]);
         }
         cmd.args(["--event", "event.json", "--"])
@@ -5985,7 +6053,7 @@ fn wanted(f: &fix::Fix, jobs: Option<Vec<String>>) -> Result<Vec<String>, RoundE
         .filter(|j| !j.is_empty())
         .unwrap_or_else(|| f.jobs.clone())
     {
-        if !rounds::valid_job(&j) {
+        if !rounds::valid_job(&j) && !(j == rounds::ALL && f.jobs.contains(&j)) {
             return Err(RoundError::Bad(format!("jobs: {j:?} is not a job id")));
         }
         if !want.contains(&j) {
@@ -6356,7 +6424,7 @@ exec git \"$@\"
         pub(crate) dir: PathBuf,
     }
 
-    fn git(cwd: &Path, args: &[&str]) -> String {
+    pub(crate) fn git(cwd: &Path, args: &[&str]) -> String {
         let o = Std::new("git")
             .args(args)
             .current_dir(cwd)
@@ -6429,7 +6497,7 @@ exec git \"$@\"
             p
         }
 
-        fn settings(&self, extra: &str) -> Settings {
+        pub(crate) fn settings(&self, extra: &str) -> Settings {
             let bin = self.root.join("bin");
             let text = format!(
                 "# as bana daemon install writes it\nrepo = o/r\nprefix = {}\ntiers = quick nightly\nhost = t\nlogin = me\nhome = {}\npath = {}\ngit = {b}/git\ngh = {b}/gh\ndocker = {b}/docker\nscript = {b}/bana\ndaemon.poll = 3600\n{extra}",
@@ -6507,7 +6575,7 @@ exec git \"$@\"
             &self.work
         }
 
-        fn read(&self, name: &str) -> String {
+        pub(crate) fn read(&self, name: &str) -> String {
             std::fs::read_to_string(self.ctl.join(name)).unwrap_or_default()
         }
 
@@ -6517,7 +6585,7 @@ exec git \"$@\"
             self.ctl.join(flag)
         }
 
-        fn set(&self, flag: &str, on: bool) {
+        pub(crate) fn set(&self, flag: &str, on: bool) {
             if on {
                 std::fs::write(self.ctl.join(flag), "").unwrap();
             } else {
@@ -6599,14 +6667,14 @@ exec git \"$@\"
         start_with(p.settings(extra)).await
     }
 
-    async fn start_with(s: Settings) -> Daemon {
+    pub(crate) async fn start_with(s: Settings) -> Daemon {
         let d = Daemon::start(s).await.unwrap();
         until("the first fetch", || d.0.lock().polls > 0).await;
         d
     }
 
     /// Gone, or a zombie nobody reaped yet.
-    fn gone(pid: &str) -> bool {
+    pub(crate) fn gone(pid: &str) -> bool {
         !alive(pid.trim().parse().unwrap())
     }
 
@@ -9239,7 +9307,7 @@ exec git \"$@\"
 
     /// What run_jobs does: a snapshot of the worktree `wt` after it wrote
     /// `fixture` (without touching its index), pushed into src for fix `sha7`.
-    fn snapshot(p: &Project, wt: &Path, sha7: &str, fixture: &str) -> String {
+    pub(crate) fn snapshot(p: &Project, wt: &Path, sha7: &str, fixture: &str) -> String {
         std::fs::write(wt.join("fixture"), fixture).unwrap();
         git(wt, &["add", "-A"]);
         let tree = git(wt, &["write-tree"]);

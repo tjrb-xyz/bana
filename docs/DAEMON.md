@@ -253,6 +253,9 @@ not queued twice.
 waits, what is pending) and `queue_build` (a branch, or everything pending). They follow the label's rules: only
 branches `daemon.branches` takes, never a tag. A push needs neither, since it queues itself.
 
+**An issue for Claude.** With `issue.label = claude`, an issue you open and label is work for Claude Code on this
+machine, and a draft pull request comes back: [docs/ISSUES.md](ISSUES.md).
+
 ## One build at a time
 
 The daemon runs one build at a time on the machine, whatever its project, and act runs a build's jobs in
@@ -553,7 +556,7 @@ one is a downgrade, which asks (`--yes`). The installer keeps the release before
 `https://github.com/tjrb-xyz/bana/releases/latest` where it redirects, a minute after it starts and then every
 five (curl, with the settings' `path`); no API, no token. When that release is newer than it is:
 
-1. The build that runs ends (and a release being published). The queue waits on disk, and says so.
+1. The build that runs ends (and a release being published, and Claude's work on an issue). The queue waits on disk, and says so.
 2. The daemon starts `bana upgrade vX.Y.Z`, the same as by hand, outside itself, as that restarts it: in a session
    of its own, and under systemd in a unit of its own.
 3. The new daemon goes on with the queue. The page says for a day that bana updated itself, and `bana daemon
@@ -621,6 +624,7 @@ In bana.conf, read at `bana add` (`bana settings` shows them):
 | `daemon.label` | `bana` | the label that queues an open pull request's branch, at `daemon.tier` or, as `bana:nightly`, at another ([The queue](#the-queue)); `none`: no label |
 | `daemon.token` | `gh` | the jobs' `GITHUB_TOKEN`: `gh` (the GitHub CLI's token, as `bana ci` gives it) or `none` (empty) |
 | `fix.rounds` | `5` | the rounds a fix may run after round 0 (1 to 100); *More rounds* adds as many again |
+| `issue.label`, `issue.turns`, `issue.budget_usd` | none, `100`, `10` | the label that hands an issue of yours to Claude Code, and its limits ([docs/ISSUES.md](ISSUES.md#settings)) |
 | `fix.token` | `none` | a fix round's `GITHUB_TOKEN`: `none` (empty, and act runs with `--action-offline-mode`) or `gh` |
 
 `act.args` (act options for `bana ci` and the daemon's builds, such as `--reuse`), `act.image` and `act.network` are read from
@@ -665,7 +669,8 @@ machine.
 
 A fix round runs the code Claude wrote the same way, with the same reach as a push, but with no token by
 default: nobody reviews it before it runs. Claude works in its worktree with your own Claude Code permission
-settings.
+settings. On [an issue you label](ISSUES.md#who-may-ask) it works unattended, so there it gets a sandbox and no
+settings of yours, and only what you wrote yourself.
 
 Logs stay on the machine.
 
@@ -686,7 +691,7 @@ Logs stay on the machine.
 | `~/.bana/<prefix>/builds/<id>/` | each build: `build.json`, `act.jsonl` (act's log), `systemd.log` (the act in each systemd container, all of it), `event.json`, `results.jsonl` and `report.md` (the CI report), `artifacts/` (act's), `dist/` (a green build's files and installer), `package/<tag>/` (a release's package) |
 | `~/.bana/<prefix>/act-cache/` | act's actions, and the macOS jobs' copies while they run |
 | `~/.bana/<prefix>/releases/` | each release: `<tag>.json`, `<tag>.log` (what gh said when it was published) and `<tag>.notes.md` (what went on GitHub) |
-| `~/.bana/<prefix>/fix/` | *Fix with Claude* and `bana fix`: each fix's worktree, and beside it `<sha7>.d/` with its brief and `rounds.json` ([FIX.md](FIX.md)) |
+| `~/.bana/<prefix>/fix/` | *Fix with Claude* and `bana fix`: each fix's worktree, and beside it `<sha7>.d/` with its brief and `rounds.json` ([FIX.md](FIX.md)); `issue-12` and `issue-12.d/` for [an issue](ISSUES.md) |
 | `~/.bana/<prefix>/state.json` | the queue, the heads seen, each branch's last green commit |
 | `~/.bana/<prefix>/vars` | optional, yours: `KEY=value` lines for `vars.*` |
 | `~/.bana/act.lock` | the lock shared with `bana ci` |

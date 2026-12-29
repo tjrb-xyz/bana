@@ -158,6 +158,10 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
     <p class="muted" id="queue-empty">Nothing waiting.</p>
     <div class="wrap"><table id="queue"></table></div>
 
+    <div id="issues-box" hidden>
+    <h3>Issues for Claude</h3>
+    <div class="wrap"><table id="issues"></table></div>
+    </div>
     <h3 id="build-heading">Build</h3>
     <p class="muted" id="build-empty">No build yet. Push to a branch the daemon watches, or use Run now.</p>
     <div id="build" hidden>
@@ -214,7 +218,7 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
     <h3>History</h3>
     <p class="muted" id="history-empty">No builds yet.</p>
     <div class="wrap"><table id="history"></table></div>
-    <details id="skipped-box" hidden><summary class="muted">Pushes not built</summary><ul class="plain" id="skipped"></ul></details>
+    <details id="skipped-box" hidden><summary class="muted">Pushes not built, issues not taken</summary><ul class="plain" id="skipped"></ul></details>
     </div>
   </section>
 
@@ -479,6 +483,7 @@ async function readQueue(l) {
   if (rows.length < 2) return l.queue.map((q) => ({ ...q, prefix: project }));
   return (await api("GET", "/queue", undefined, "/ci/v1")).filter((q) => q.state !== "running");
 }
+const jobName = (j) => j === "*" ? "all jobs" : j;
 // Why a build was queued: `asked` is Claude, or the pull request whose label asked (#12); and
 // the job, when it is only one.
 const why = (b) => (b.asked ? (b.asked[0] === "#" ? "label on " : "added by ") + b.asked : b.trigger === "queue" ? "added" : b.trigger)
@@ -502,6 +507,23 @@ function waitingFor(q, l) {
   return esc(q.waiting || (l.running ? "the build before it" : ""));
 }
 
+// The issues handed to Claude Code: one works at a time, the others wait.
+const issueWords = { queued: "waits for its turn", running: "Claude works on it", done: "done", failed: "not finished" };
+function issueRows(l, issues) {
+  if (!issues.length) return "";
+  return "<tr><th>Issue</th><th>State</th><th>Asked</th><th>Took</th><th>Pull request</th><th></th></tr>" + issues.map((i) => {
+    const n = Number(i.number), url = githubUrl(i.url), pull = githubUrl(i.pull);
+    const dot = { running: "running", queued: "queued", done: "success", failed: "failure" }[i.state] || "";
+    const took = i.started_at && i.state !== "queued" ? dur((i.ended_at || l.now) - i.started_at) : "";
+    const button = i.state === "running" ? `<button class="danger" data-issue="${n}" data-do="stop">Stop</button>`
+      : i.session && i.state !== "queued" ? `<button data-issue="${n}" data-do="open" title="On the machine bana runs on">Open in Claude Desktop</button>` : "";
+    return `<tr><td>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener">#${n}</a>` : `#${n}`} ${esc(i.title)}</td>
+      <td><span class="dot ${dot}"></span>${esc(issueWords[i.state] || i.state)}${i.why ? ": " + esc(i.why) : ""}</td>
+      <td>${esc(ago(l.now, i.asked_at))}</td><td>${esc(took)}</td>
+      <td>${pull ? `<a href="${esc(pull)}" target="_blank" rel="noopener">#${esc(pull.split("/").pop())}</a>` : ""}</td><td>${button}</td></tr>`;
+  }).join("");
+}
+
 function historyRows(l) {
   if (!builds.length) return "";
   const sel = shown && shown.id;
@@ -509,7 +531,7 @@ function historyRows(l) {
     const id = Number(b.id);
     const st = b.unposted ? `${Number(b.posted)} posted, ${Number(b.unposted)} waiting` : b.posted ? `${Number(b.posted)} posted` : "";
     const when = b.ended_at ? ago(l.now, b.ended_at) : b.state;
-    const reason = (b.fix ? `fix ${b.fix} · round ${Number(b.round)}` + (b.job ? ` · ${b.job}` : "") : why(b))
+    const reason = (b.fix ? `${b.fix.startsWith("issue-") ? "" : "fix "}${b.fix} · round ${Number(b.round)}` + (b.job ? ` · ${jobName(b.job)}` : "") : why(b))
       + (b.attempt > 1 ? ` (attempt ${Number(b.attempt)})` : "");
     return `<tr class="${id === sel ? "sel" : ""}"><td><span class="dot ${esc(b.state)}"></span><a href="${esc(at("build=" + id))}">#${id}</a> <span class="muted">${esc(when)}</span></td>
       <td>${esc(b.ref)}</td><td class="mono">${esc(shortSha(b.sha))}</td><td>${esc(b.tier)}</td><td>${esc(reason)}</td>
@@ -623,7 +645,7 @@ async function renderBuild() {
   const ended = ["success", "failure", "error"].includes(v.state), report = ended && r.report;
   const job = report ? "" : r.job || (r.build || !running ? failed && failed.key : null) || null;
   // A one-job build: the jobs it ran, not the rest of the workflow's.
-  const ran = (v.jobs || []).filter((j) => !v.job || j.state !== "skipped");
+  const ran = (v.jobs || []).filter((j) => !v.job || v.job === "*" || j.state !== "skipped");
   const chips = [["", "All jobs", "", null]].concat(ran.map((j) => [j.key, j.key, j.state, j.step]));
   const links = chips.map(([key, label, state, step]) => {
     const a = text("a", label + (step ? " · " + step : ""), "chip " + state + (!report && (key || null) === job ? " sel" : ""));
@@ -733,7 +755,7 @@ async function loadFix(v) {
   if (!v || !(v.fix || ["success", "failure", "error"].includes(v.state))) return null;
   try {
     // The fix of the failing commit, or the one whose round this build is.
-    const f = (await api("GET", "/fixes")).fixes.find((x) => x.sha === v.sha || x.fix === v.fix);
+    const f = (await api("GET", "/fixes")).fixes.find((x) => x.fix === v.fix || (x.sha === v.sha && x.origin !== "issue"));
     return f ? await api("GET", `/fixes/${encodeURIComponent(f.fix)}`) : null;
   } catch (e) { return null; }
 }
@@ -751,7 +773,7 @@ function renderFix(id, v) {
   const n = f.ahead;
   const commits = n === undefined ? "" : n === null ? ", its branch is gone"
     : n ? `, ${n} commit${n === 1 ? "" : "s"} on it` : ", no commits on it yet";
-  $("fix-line").textContent = `Fix ${f.fix}: ${f.branch}${commits}` + (f.worktree_there === false ? ", its worktree removed" : `, in ${f.worktree}`);
+  $("fix-line").textContent = `${f.origin === "issue" ? "Issue #" + f.fix.replace("issue-", "") : "Fix " + f.fix}: ${f.branch}${commits}` + (f.worktree_there === false ? ", its worktree removed" : `, in ${f.worktree}`);
   const link = typeof f.link === "string" && /^claude-cli:\/\//.test(f.link) ? f.link : null;
   if (!link || f.worktree_there === false) return;
   $("fix-how").hidden = false;
@@ -782,7 +804,7 @@ function renderRounds(f) {
     li.append(text("span", "", "dot " + r.state), `Round ${Number(r.n)} ${roundWords[r.state] || r.state}` + (r.repeat ? " (again)" : ""), " ");
     li.append(text("span", shortSha(r.sha), "mono muted"), " ");
     for (const b of r.builds || []) {
-      const a = text("a", `${b.job} #${Number(b.id)}`, "chip " + b.state);
+      const a = text("a", `${jobName(b.job)} #${Number(b.id)}`, "chip " + b.state);
       a.href = at("build=" + Number(b.id));
       li.append(a, " ");
     }
@@ -1213,6 +1235,9 @@ async function refreshLocal() {
     const queue = await readQueue(l);
     $("queue").innerHTML = queueRows(l, queue);
     $("queue-empty").hidden = queue.length > 0;
+    const issues = l.issues || [];
+    $("issues-box").hidden = !issues.length;
+    $("issues").innerHTML = issueRows(l, issues);
     try { releases = (await api("GET", "/releases")).releases || []; } catch (e) { releases = []; }
     await renderRelease();
     await renderBuild();
@@ -1243,12 +1268,15 @@ async function actLocal(method, path, body, base) {
 document.addEventListener("click", (e) => {
   const b = e.target.closest("button[data-remove]");
   if (b) actLocal("POST", `/builds/${Number(b.dataset.remove)}/cancel`, undefined, projectBase(b.dataset.of));
+  const i = e.target.closest("button[data-issue]");
+  if (i) actLocal("POST", `/issues/${Number(i.dataset.issue)}/${i.dataset.do === "stop" ? "stop" : "open"}`);
 });
 $("build-cancel").addEventListener("click", () => { if (shown) actLocal("POST", `/builds/${shown.id}/cancel`); });
 // Run now…, Run JOB… and Re-run… ask first, saying what will run: which jobs,
 // the ref and its commit (`commit`: "main's head 1a2b3c4"), the tier, and for a
 // split project where.
 function askRun(first, job, commit, tier) {
+  if (job === "*") job = ""; // an issue's round
   const jobs = job ? `${job} (and the jobs it needs)` : "all jobs";
   let q = `${first}${jobs} of ${commit}, at tier ${tier || "none"}?`;
   if (job) q += "\nOne job posts its jobs' statuses, not the build's, and leaves the commit's own build to come (green does not move).";

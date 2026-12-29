@@ -685,6 +685,8 @@ fn local_routes(d: Daemon) -> Router {
         .route("/fixes/{fix}/push", post(push_fix))
         .route("/fixes/{fix}/drop", post(drop_fix))
         .route("/fixes/{fix}/forget", post(forget_fix))
+        .route("/issues/{n}/stop", post(stop_issue))
+        .route("/issues/{n}/open", post(open_issue))
         .route("/daemon", post(set_daemon))
         .route("/daemon/poll", post(poll))
         .route("/queue", post(queue_build))
@@ -837,8 +839,25 @@ fn local_view(d: &Daemon) -> Value {
         None => Value::Null,
     };
     v["skipped"] = json!(d.skipped().iter().rev().take(20).collect::<Vec<_>>());
+    v["issues"] = json!(d.issues().into_iter().take(20).collect::<Vec<_>>());
     v["port"] = json!(s.port);
     v
+}
+
+/// Stops Claude Code on an issue; what it committed is still pushed.
+async fn stop_issue(State(d): D, Path(n): Path<u64>) -> Response {
+    match d.stop_issue(n) {
+        Ok(()) => Json(json!({ "issue": n })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e),
+    }
+}
+
+/// Opens an issue's session in Claude Desktop, on this machine.
+async fn open_issue(State(d): D, Path(n): Path<u64>) -> Response {
+    match d.open_issue(n).await {
+        Ok(()) => Json(json!({ "issue": n })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1081,9 +1100,9 @@ async fn fixes(State(d): D) -> Json<Value> {
     Json(json!({ "fixes": d.fixes().await }))
 }
 
-/// A fix's name: 4 to 64 hex digits of its commit (its sha7).
+/// A fix's name: 4 to 64 hex digits of its commit (its sha7), or an issue's.
 fn fix_name(name: &str) -> bool {
-    (4..=64).contains(&name.len()) && name.bytes().all(|b| b.is_ascii_hexdigit())
+    fix::valid_name(name)
 }
 
 /// One fix, by its sha7 (4 to 64 hex digits of its commit).
@@ -1296,11 +1315,11 @@ async fn drop_fix(State(d): D, Path(name): Path<String>, Json(b): Json<DropFix>)
 /// running one is cancelled), and its refs in src. {fix, builds}. 409 while
 /// the fix still has its worktree: Discard drops a fix whole.
 async fn forget_fix(State(d): D, Path(name): Path<String>) -> Response {
-    if name.len() != 7
-        || !name
+    let sha7 = name.len() == 7
+        && name
             .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    if !sha7 && crate::issue::number(&name).is_none() {
         return err(
             StatusCode::BAD_REQUEST,
             "fix: its commit's first 7 hex digits",

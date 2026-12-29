@@ -23,7 +23,9 @@
 #   bana fix drop [FIX] [--force] [--delete-branch]   remove the worktree (--force: with its
 #                          changes) and the daemon's round builds; the branch stays while
 #                          it has commits
-#   FIX: the commit's first digits (4 or more); by default the fix you are in, else the newest.
+#   bana fix open [FIX]    the session of an issue Claude worked on, in Claude Desktop
+#   FIX: the commit's first digits (4 or more), or issue-12 for an issue's; by default the fix
+#   you are in, else the newest.
 #   Claude Code works in the worktree with your own settings, plus rules against git push:
 #   a guard for Claude, not a lock (docs/FIX.md), and bana's tools (bana mcp): run_jobs runs
 #   the failed jobs through the daemon, commit_fix commits a green round. bana pushes
@@ -309,7 +311,7 @@ fix_all() {
   local f x
   for f in "$home"/fix/*.d/fix.json; do
     x=${f%.d/fix.json} x=${x##*/}
-    if [[ -f $f && $x =~ ^[0-9a-f]{7}$ ]]; then printf '%s %s\n' "$(fix_json updated <"$f")" "$x"; fi
+    if [[ -f $f && $x =~ ^([0-9a-f]{7}|issue-[1-9][0-9]*)$ ]]; then printf '%s %s\n' "$(fix_json updated <"$f")" "$x"; fi
   done | sort -k1,1nr -k2,2r
 }
 
@@ -321,8 +323,13 @@ fix_find() { # [FIX]
   all=$(fix_all)
   [[ -n $all ]] || die "No fix yet: bana fix makes one"
   if [[ -n $n ]]; then
-    [[ $n =~ ^[0-9a-f]{4,64}$ ]] || die "No fix $1"
+    [[ $n =~ ^([0-9a-f]{4,64}|issue-[1-9][0-9]*)$ ]] || die "No fix $1"
     while read -r _ x; do
+      # An issue's only by its name: it may start at a commit that failed.
+      if [[ $x == issue-* || $n == issue-* ]]; then
+        [[ $x != "$n" ]] || hits+=("$x")
+        continue
+      fi
       [[ $(fx "$x" sha) != "$n"* && $n != "$x"* ]] || hits+=("$x")
     done <<<"$all"
     ((${#hits[@]} < 2)) || die "$1 names more than one fix: ${hits[*]}"
@@ -369,6 +376,7 @@ fix_list() {
     case $(fx "$x" origin) in
     build) from="daemon build $(fx "$x" build)" ;;
     run) from="bana ci here" ;;
+    issue) from="issue #${x#issue-}: $(fix_issue "$x" title)" ref='' ;;
     *) from="a pasted log" ;;
     esac
     [[ $ref != refs/heads/* ]] || from+=", on ${ref#refs/heads/}"
@@ -414,13 +422,35 @@ fix_push() { # [FIX] [--pr]
   [[ -n $pr ]] || return 0
   command -v gh >/dev/null || die "--pr needs the GitHub CLI: brew install gh, then gh auth login"
   args=(pr create --fill)
-  if [[ $ref == refs/heads/* ]]; then args+=(--base "${ref#refs/heads/}")
+  # An issue's ref is its own branch: its pull request goes to the default one.
+  if [[ $x == issue-* ]]; then :
+  elif [[ $ref == refs/heads/* ]]; then args+=(--base "${ref#refs/heads/}")
   else warn "The failure was on no branch: the pull request goes to the default branch"; fi
   args+=(--head "$branch")
   r=$(fx "$x" repo)
   [[ -n $r ]] || r=$repo
   [[ ! $r =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || args+=(--repo "$r")
   (cd "$(fx "$x" checkout)" && gh "${args[@]}")
+}
+
+# KEY of FIX's issue.json.
+fix_issue() { fix_json "$2" <"$home/fix/$1.d/issue.json" 2>/dev/null || true; } # FIX KEY
+
+# An issue's session, in Claude Desktop: Claude Code hands it over, and Desktop goes on with
+# it in the worktree.
+fix_open() { # [FIX]
+  local x sid wt
+  (($# <= 1)) || fix_usage
+  case ${1:-} in -*) fix_usage ;; esac
+  x=$(fix_find "${1:-}")
+  [[ $x == issue-* ]] || die "bana fix open is for an issue's session (issue-12), not $x: bana fix starts Claude Code on a failure"
+  [[ $(fix_issue "$x" state) != running ]] || die "Claude Code still works on $x: wait, or stop it on bana's page"
+  sid=$(fix_issue "$x" session) wt=$(fx "$x" worktree)
+  [[ -n $sid ]] || die "$x has no session yet"
+  [[ -d $wt ]] || die "$wt: the worktree is gone"
+  command -v claude >/dev/null || die "Claude Code (claude) is not on PATH: https://claude.com/claude-code"
+  cd "$wt" || die "No worktree $wt"
+  claude --desktop --resume "$sid" || die "Claude Desktop did not open it. In a terminal: cd $wt && claude --resume $sid"
 }
 
 fix_drop() { # [FIX] [--force] [--delete-branch]
@@ -466,6 +496,7 @@ fix_main() {
   list) shift; (($# == 0)) || fix_usage; fix_list ;;
   push) shift; fix_push "$@" ;;
   drop) shift; fix_drop "$@" ;;
+  open) shift; fix_open "$@" ;;
   *) fix_start "$@" ;;
   esac
 }

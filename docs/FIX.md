@@ -159,6 +159,7 @@ builds age out of the history loses its refs there too.
 ```sh
 bana fix list                        # the fixes: where each stands, rounds, branch, commits, changes
 bana fix brief [FIX]                 # what failed, where and how it ran
+bana fix open issue-12               # an issue's session, in Claude Desktop (docs/ISSUES.md)
 bana fix push [FIX] [--pr]           # git push -u origin bana/fix-d4b5174; the daemon builds it
 bana fix drop [FIX]                  # remove the worktree; the branch stays while it has commits
 bana fix drop [FIX] --force          # even with changes not committed (they go)

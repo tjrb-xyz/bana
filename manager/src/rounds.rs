@@ -26,6 +26,10 @@ use std::path::{Path, PathBuf};
 /// rounds.json's version.
 const VERSION: u32 = 1;
 
+/// Every job of the tier, as `bana ci` runs it without `-j`: what an issue's
+/// rounds run ([`crate::issue`]), one build for them all.
+pub const ALL: &str = "*";
+
 /// rounds.json.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -46,7 +50,7 @@ pub struct Round {
     pub sha: String,
     /// Its tree: the gate and commit_fix compare the worktree's with it.
     pub tree: String,
-    /// The jobs it runs (`bana ci -j`), one build each.
+    /// The jobs it runs (`bana ci -j`, or [`ALL`]), one build each.
     pub jobs: Vec<String>,
     /// Its builds, in the order queued: a retry adds one for its job.
     pub builds: Vec<RoundBuild>,
@@ -165,7 +169,8 @@ impl Round {
     /// Whether it ran each of `jobs`: a round of other jobs says nothing of
     /// them (commit_fix wants the failed ones green).
     pub fn covers(&self, jobs: &[String]) -> bool {
-        jobs.iter().all(|j| self.jobs.contains(j))
+        jobs.iter()
+            .all(|j| self.jobs.contains(j) || self.jobs.iter().any(|mine| mine == ALL))
     }
 
     /// Whether its result answers a round of `jobs` on its tree: it ran those
@@ -174,7 +179,9 @@ impl Round {
     pub fn answers(&self, jobs: &[String]) -> bool {
         match self.state {
             BuildState::Success => self.covers(jobs),
-            BuildState::Failure => self.covers(jobs) && self.jobs.len() == jobs.len(),
+            BuildState::Failure => {
+                self.jobs.len() == jobs.len() && jobs.iter().all(|j| self.jobs.contains(j))
+            }
             _ => false,
         }
     }
