@@ -15,7 +15,7 @@
 //! by an older bana's daemon) is kept as its error, shown by `bana list`, and
 //! the others run on.
 
-use crate::daemon::{Daemon, Machine, Settings, MACHINE_DIR, PAUSED};
+use crate::daemon::{Daemon, Machine, Settings, MACHINE_DIR};
 use crate::upgrade;
 use axum::Router;
 use serde_json::{json, Value};
@@ -349,7 +349,8 @@ impl Registry {
     }
 
     /// The machine's one queue: the build that runs, then every project's
-    /// queued builds in the order they run, then those a pause holds. Each is
+    /// queued builds in the order they run, then those a pause or a branch
+    /// they depend on holds. Each is
     /// the project's own row ([`crate::actlog::QueuedView`]) with its
     /// `prefix` and `state` (`running`, `queued` or `held`).
     pub fn queue(&self) -> Vec<Value> {
@@ -374,9 +375,9 @@ impl Registry {
                 ));
             }
             let mut line = VecDeque::new();
-            for (r, paused) in d.line() {
-                if paused {
-                    let view = json!(r.view(Some(PAUSED.into())));
+            for (r, held_by) in d.line() {
+                if held_by.is_some() {
+                    let view = json!(r.view(held_by));
                     held.push((r.queued_at, row(&prefix, "held", view)));
                 } else {
                     let why = sum.queue.iter().find(|q| q.id == r.id);
