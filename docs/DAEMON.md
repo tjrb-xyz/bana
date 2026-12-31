@@ -184,6 +184,24 @@ it in the browser's local storage, so GitHub's *Details* links open builds direc
 loopback only, behind the token in `~/.bana/manager-token`. To see it from another machine:
 `ssh -L 8471:127.0.0.1:8470 macbook.local`, then `http://127.0.0.1:8471/#token=…` with that machine's token.
 
+### Computers
+
+The page's first section, *Computers*, shows every computer that takes part in the builds: this one, and those you
+add. Each has a row: whether it answers, its bana, the build it runs and how many wait, and its projects with their
+last build. There you *Pause* or *Resume* one project or all of them on that computer, and *Cancel…* the build it
+runs. A pause is the one `bana pause` makes there: it lasts until you resume, here or there. Each computer builds the
+projects added on it (`bana add`), by itself: bana does not share one queue between them. So a project that two of them
+build builds every push twice, and the page says so; pause it on one.
+
+*Add a computer…* takes what `ssh` takes, `[user@]host` or a name of `~/.ssh/config`. There, the daemon has to run
+(`bana daemon install`), with curl; from here, ssh has to log in with a key and nothing to type (on a Mac, *Remote
+Login* in System Settings, General, Sharing). When it cannot, the page says why, such as a host key you have not
+accepted yet: run `ssh HOST` once in a terminal. *Remove…* takes the computer off the page and changes nothing on it.
+
+Nothing listens beyond loopback for this. This daemon runs `ssh HOST sh -s` with a small script, which asks the
+daemon there on its own loopback, with the token there, which stays there. The computers are asked while the page is
+open, each at most every 10 seconds. They are lines of `~/.bana/computers.conf`.
+
 ## Which pushes run
 
 A push runs when:
@@ -746,6 +764,7 @@ Logs stay on the machine.
 | `~/.bana/<prefix>/fix/` | *Fix with Claude* and `bana fix`: each fix's worktree, and beside it `<sha7>.d/` with its brief and `rounds.json` ([FIX.md](FIX.md)); `issue-12` and `issue-12.d/` for [an issue](ISSUES.md) |
 | `~/.bana/<prefix>/state.json` | the queue, the heads seen, each branch's last green commit |
 | `~/.bana/<prefix>/vars` | optional, yours: `KEY=value` lines for `vars.*` |
+| `~/.bana/computers.conf` | the other [computers](#computers) on the page, a line each |
 | `~/.bana/act.lock` | the lock shared with `bana ci` |
 | `~/.bana/act-linux/` | the pinned Linux act that systemd containers run, downloaded once a CPU |
 | `~/Library/Logs/bana/bana.log` | the daemon's log on a Mac (`journalctl --user -u bana` on Linux) |
@@ -765,6 +784,8 @@ On loopback, behind the token in `~/.bana/manager-token` but for the health:
 | `GET /ci/v1/projects` | a line a project: `{prefix, repo, checkout, paused, error, queue, running, last}` |
 | `POST /ci/v1/projects` | read the projects' settings again (`bana add`, `remove`, `pause` and `resume` send it): start the new ones, start the changed ones again, drop the removed ones; the same answer |
 | `GET /ci/v1/queue` | the machine's queue in the order it runs, a line a build: `{prefix, id, ref, sha, tier, trigger, asked, job, queued_at, state, waiting}`; `state` is `running`, `queued` or `held` (paused, or a branch it depends on has not passed: `waiting` says which) |
+| `/ci/v1/computers` | `GET`: a line a [computer](#computers), this one (`host` `""`) first: `{host, here, machine, version, state, error, seen_at, projects, queue}`; `state` is `online`, `offline` or `asking`; `POST {host}`: adds one, once it answers |
+| `POST /ci/v1/computers/…` | `pause` `{host, project?, paused}`, `cancel` `{host, project, build}`, `remove` `{host}`; 409 with the reason when it cannot |
 | `POST /ci/v1/p/<prefix>/queue` | `{ref, tier?}`: fetches, then queues that branch at the back: `{build, ref, sha, tier, already, paused}`; 409 with the reason when it cannot |
 | `/ci/v1/p/<prefix>/pending` | `GET`: the branches nobody built, a line each, `{ref, sha, tier, at}`; `POST`: queues them, each with its `build` |
 | `/ci/v1/p/<prefix>/…` | the project's routes: `local`, `builds…`, `fixes…`, `releases…`, `daemon` (`{paused}`), `daemon/poll`, `queue/clear`, and the runner pool's. 404 for a project not added, 503 for one the daemon cannot start |

@@ -45,6 +45,8 @@ pub struct Registry {
     /// bana's home: `<home>/<prefix>` are the projects.
     home: PathBuf,
     machine: Machine,
+    /// The other computers the page shows.
+    computers: Arc<crate::computers::Computers>,
     /// Wakes the runner; every project's daemon has it.
     run: Arc<Notify>,
     /// Counts the changes: any project's summary, or the projects.
@@ -82,6 +84,7 @@ impl Registry {
     fn new(home: &Path, machine: Machine) -> Self {
         Self {
             home: home.to_path_buf(),
+            computers: crate::computers::Computers::new(home, &machine.path),
             machine,
             run: Arc::new(Notify::new()),
             changed: watch::Sender::new(0),
@@ -139,8 +142,20 @@ impl Registry {
         Arc::new(r)
     }
 
+    /// Its other computers reached through `ssh`, a stand-in (tests).
+    #[cfg(test)]
+    pub(crate) fn with_ssh(self: Arc<Self>, ssh: &str) -> Arc<Self> {
+        let mut r = Arc::into_inner(self).expect("not shared yet");
+        r.computers = crate::computers::Computers::with_ssh(&r.home, &r.machine.path, ssh);
+        Arc::new(r)
+    }
+
     pub fn machine(&self) -> &Machine {
         &self.machine
+    }
+
+    pub fn computers(&self) -> &Arc<crate::computers::Computers> {
+        &self.computers
     }
 
     pub fn home(&self) -> &Path {

@@ -9,10 +9,13 @@ branch it depends on has passed, or is merged.
 
 | Branch | Depends on | Work |
 |---|---|---|
+| `claude/project-thread-hwecj4` | none | [PR 18](https://github.com/tjrb-xyz/bana/pull/18): the page's *Computers* section: see, pause and cancel builds on every computer that runs bana. |
 | `claude/project-thread-on2jv6` | none | [PR 15](https://github.com/tjrb-xyz/bana/pull/15): every green build offers what its jobs made to download. Checks pass, ready to merge. |
 
 ## Notes
 
+- 2026-12-31: `claude/project-thread-hwecj4` (*Computers*) changes `page.html`, `server.rs`, `registry.rs` and the docs
+  too. It merges without conflicts with PR 15 and PR 17, in any order.
 - 2026-12-29: PR 15 already has PR 14 (this file, and builds that wait for their dependencies) merged in, so it can go
   to `main` by itself.
 

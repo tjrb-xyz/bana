@@ -514,6 +514,10 @@ pub fn router(m: Arc<Manager>, access: Arc<Access>) -> Router {
 pub fn daemon_router(r: Arc<Registry>, access: Arc<Access>) -> Router {
     let api = Router::new()
         .route("/health", get(daemon_health))
+        .route("/computers", get(computers).post(add_computer))
+        .route("/computers/remove", post(remove_computer))
+        .route("/computers/pause", post(pause_computer))
+        .route("/computers/cancel", post(cancel_on_computer))
         .route("/projects", get(projects).post(rescan))
         .route("/queue", get(machine_queue))
         .route("/p/{prefix}/local", get(project_local))
@@ -592,6 +596,89 @@ fn rows(rows: Vec<Value>) -> Response {
         false => format!("[\n{}\n]\n", lines.join(",\n")),
     };
     ([(header::CONTENT_TYPE, "application/json")], body).into_response()
+}
+
+/// The computers that take part in the builds: this one, then those added.
+async fn computers(State(r): R) -> Response {
+    let mut all = vec![
+        json!({"host": "", "here": true, "state": "online", "error": null,
+        "machine": r.machine().machine, "version": env!("CARGO_PKG_VERSION"),
+        "projects": r.rows(), "queue": r.queue()}),
+    ];
+    match r.computers().rows() {
+        Ok(others) => all.extend(others),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e),
+    }
+    rows(all)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Computer {
+    host: String,
+}
+
+fn done(r: Result<(), String>) -> Response {
+    match r {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(e) => err(StatusCode::CONFLICT, e),
+    }
+}
+
+async fn add_computer(State(r): R, Json(b): Json<Computer>) -> Response {
+    done(r.computers().add(&b.host).await)
+}
+
+async fn remove_computer(State(r): R, Json(b): Json<Computer>) -> Response {
+    done(r.computers().remove(&b.host))
+}
+
+/// `host` "" is this computer; without `project`, every project there.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PauseComputer {
+    host: String,
+    project: Option<String>,
+    paused: bool,
+}
+
+async fn pause_computer(State(r): R, Json(b): Json<PauseComputer>) -> Response {
+    if !b.host.is_empty() {
+        let (project, paused) = (b.project, b.paused);
+        let action = crate::computers::Action::Pause { project, paused };
+        return done(r.computers().act(&b.host, &action).await);
+    }
+    let mut found = false;
+    for (prefix, d) in r.daemons() {
+        if b.project.as_ref().is_none_or(|p| *p == prefix) {
+            d.set_paused(b.paused);
+            found = true;
+        }
+    }
+    match found {
+        true => done(Ok(())),
+        false => done(Err("no such project runs here".into())),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CancelOnComputer {
+    host: String,
+    project: String,
+    build: u64,
+}
+
+async fn cancel_on_computer(State(r): R, Json(b): Json<CancelOnComputer>) -> Response {
+    if !b.host.is_empty() {
+        let (project, id) = (b.project, b.build);
+        let action = crate::computers::Action::Cancel { project, id };
+        return done(r.computers().act(&b.host, &action).await);
+    }
+    done(match r.daemon(&b.project) {
+        Some(d) => d.cancel(b.build, "cancelled from the page"),
+        None => Err(format!("no project {}", b.project)),
+    })
 }
 
 /// Each project: its repo, checkout, pause, error, queue, running and last build.
@@ -2845,5 +2932,131 @@ esac"#,
         assert_eq!(code, 400);
         d.shutdown().await;
         p.remove();
+    }
+
+    /// Two daemons, one reached through a stand-in ssh that runs the script
+    /// here, where the second's API listens.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn another_computer_is_added_paused_and_removed_over_ssh() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_far, there, far_app) = daemon_app("computers-far").await;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        // The far daemon's guard knows port 8470: its requests say so.
+        let far_app = far_app.layer(axum::middleware::map_request(
+            |mut q: axum::extract::Request| async move {
+                q.headers_mut()
+                    .insert(header::HOST, "127.0.0.1:8470".parse().unwrap());
+                q
+            },
+        ));
+        tokio::spawn(async move { axum::serve(l, far_app).await });
+        let dir = scratch("computers-ssh");
+        std::fs::create_dir_all(dir.join("daemon.d")).unwrap();
+        std::fs::write(
+            dir.join("daemon.d/settings"),
+            format!("# written by bana\nport = {port}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("manager-token"), TOKEN).unwrap();
+        let ssh = dir.join("ssh");
+        std::fs::write(
+            &ssh,
+            format!(
+                "#!/bin/sh\ncase \"$*\" in\n*\" mini sh -s\") echo Welcome; BANA_HOME='{}' exec sh -s ;;\n*) echo 'Host key verification failed.' >&2; exit 255 ;;\nesac\n",
+                dir.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let p = Project::new("computers-here");
+        let here = start_daemon(&p, "").await;
+        let r = Registry::of(vec![here.clone()]).with_ssh(&ssh.to_string_lossy());
+        let app = daemon_router(r, Arc::new(Access::loopback(TOKEN, 8470, &["/ci/v1/"])));
+        let post = |path: &'static str, body: Value| {
+            let app = app.clone();
+            async move { call(&app, "POST", path, Some(body), true).await }
+        };
+
+        let (code, v) = call(&app, "GET", "/ci/v1/computers", None, true).await;
+        assert_eq!((code, v.as_array().unwrap().len()), (200, 1), "{v}");
+        assert_eq!((&v[0]["here"], &v[0]["host"]), (&json!(true), &json!("")));
+        let (code, _) = call(&app, "GET", "/ci/v1/computers", None, false).await;
+        assert_eq!(code, 401);
+
+        let (code, v) = post("/ci/v1/computers", json!({"host": "-oProxyCommand=x"})).await;
+        assert_eq!(code, 409, "{v}");
+        let (code, v) = post("/ci/v1/computers", json!({"host": "other"})).await;
+        assert_eq!(code, 409);
+        assert!(
+            v["error"].as_str().unwrap().contains("run ssh other"),
+            "{v}"
+        );
+        let (code, v) = post("/ci/v1/computers", json!({"host": "mini"})).await;
+        assert_eq!(code, 200, "{v}");
+        let (code, _) = post("/ci/v1/computers", json!({"host": "mini"})).await;
+        assert_eq!(code, 409, "twice");
+
+        let far = || async { call(&app, "GET", "/ci/v1/computers", None, true).await.1[1].clone() };
+        let v = far().await;
+        assert_eq!(
+            (&v["state"], &v["host"]),
+            (&json!("online"), &json!("mini"))
+        );
+        let prefix = v["projects"][0]["prefix"].as_str().unwrap().to_string();
+        assert_eq!(v["projects"][0]["paused"], false);
+
+        // One project, then every project; this computer's stay as they are.
+        let one = json!({"host": "mini", "project": prefix, "paused": true});
+        assert_eq!(post("/ci/v1/computers/pause", one).await.0, 200);
+        assert!(there.published().watcher.paused && !here.published().watcher.paused);
+        assert_eq!(far().await["projects"][0]["paused"], true);
+        let all = json!({"host": "mini", "paused": false});
+        assert_eq!(post("/ci/v1/computers/pause", all).await.0, 200);
+        assert!(!there.published().watcher.paused);
+        assert_eq!(
+            post(
+                "/ci/v1/computers/pause",
+                json!({"host": "", "paused": true})
+            )
+            .await
+            .0,
+            200
+        );
+        assert!(here.published().watcher.paused && !there.published().watcher.paused);
+
+        // The far daemon's own reason comes back; a project is never shell.
+        let c = json!({"host": "mini", "project": prefix, "build": 999});
+        let (code, v) = post("/ci/v1/computers/cancel", c).await;
+        assert_eq!(code, 409);
+        assert!(
+            v["error"]
+                .as_str()
+                .unwrap()
+                .contains("not queued or running"),
+            "{v}"
+        );
+        let c = json!({"host": "mini", "project": "x';id;'", "build": 1});
+        let (code, v) = post("/ci/v1/computers/cancel", c).await;
+        assert_eq!((code, v["error"].as_str()), (409, Some("not a project")));
+
+        assert_eq!(
+            post("/ci/v1/computers/remove", json!({"host": "mini"}))
+                .await
+                .0,
+            200
+        );
+        let (_, v) = call(&app, "GET", "/ci/v1/computers", None, true).await;
+        assert_eq!(v.as_array().unwrap().len(), 1);
+        assert_eq!(
+            post("/ci/v1/computers/remove", json!({"host": "mini"}))
+                .await
+                .0,
+            409
+        );
+        there.stop_fully().await;
+        here.stop_fully().await;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
