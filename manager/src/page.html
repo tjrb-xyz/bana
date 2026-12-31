@@ -180,6 +180,7 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
 
     <div id="issues-box" hidden>
     <h3>Issues for Claude</h3>
+    <p class="muted" id="desk"></p>
     <div class="wrap"><table id="issues"></table></div>
     </div>
     <h3 id="build-heading">Build</h3>
@@ -527,16 +528,30 @@ function waitingFor(q, l) {
   return esc(q.waiting || (l.running ? "the build before it" : ""));
 }
 
-// The issues handed to Claude Code: one works at a time, the others wait.
-const issueWords = { queued: "waits for its turn", running: "Claude works on it", done: "done", failed: "not finished" };
+// Claude Desktop works on the issues: its scheduled task, which the owner makes
+// once, looks for one. The links open Claude Desktop with the words typed.
+function deskLine(l, issues) {
+  const d = l.desk;
+  if (!d) return "";
+  const link = (url, words, how) => /^claude:\/\//.test(url) ? `<a href="${esc(url)}" title="${esc(how)}">${esc(words)}</a>` : "";
+  const setup = link(d.setup, "Set up in Claude Desktop", "Allow the folder, press send, then allow the scheduled task");
+  if (!d.looked) return `Label an issue of yours <code>${esc(d.label)}</code> on GitHub, and Claude works on it in Claude Desktop, on this machine. Once, for all your projects: ${setup}, allow the folder, press send, and allow the scheduled task it makes. bana then adds the label to each repository.`;
+  const busy = issues.some((i) => i.state === "running");
+  const waits = !busy && issues.some((i) => i.state === "queued");
+  const start = waits ? " " + link(d.start, "Start now", "In a new session of Claude Desktop: press send") + "." : "";
+  // While Claude works on an issue, the task's next run waits.
+  const late = !busy && l.now - d.looked > 6 * 60 * Number(d.every);
+  return `Label an issue of yours <code>${esc(d.label)}</code> on GitHub. Claude Desktop last looked ${esc(ago(l.now, d.looked))}` + (late ? `: is it open? If its task is gone: ${setup}.` : `, and looks every ${Number(d.every)} minutes.`) + start;
+}
+// One is worked on at a time, the others wait.
+const issueWords = { queued: "waits for Claude Desktop", running: "Claude works on it", done: "done", failed: "not finished" };
 function issueRows(l, issues) {
   if (!issues.length) return "";
   return "<tr><th>Issue</th><th>State</th><th>Asked</th><th>Took</th><th>Pull request</th><th></th></tr>" + issues.map((i) => {
     const n = Number(i.number), url = githubUrl(i.url), pull = githubUrl(i.pull);
     const dot = { running: "running", queued: "queued", done: "success", failed: "failure" }[i.state] || "";
     const took = i.started_at && i.state !== "queued" ? dur((i.ended_at || l.now) - i.started_at) : "";
-    const button = i.state === "running" ? `<button class="danger" data-issue="${n}" data-do="stop">Stop</button>`
-      : i.session && i.state !== "queued" ? `<button data-issue="${n}" data-do="open" title="On the machine bana runs on">Open in Claude Desktop</button>` : "";
+    const button = i.state === "running" ? `<button class="danger" data-issue="${n}" title="bana takes the issue back: its session can test and commit nothing more">Stop</button>` : "";
     return `<tr><td>${url ? `<a href="${esc(url)}" target="_blank" rel="noopener">#${n}</a>` : `#${n}`} ${esc(i.title)}</td>
       <td><span class="dot ${dot}"></span>${esc(issueWords[i.state] || i.state)}${i.why ? ": " + esc(i.why) : ""}</td>
       <td>${esc(ago(l.now, i.asked_at))}</td><td>${esc(took)}</td>
@@ -1337,8 +1352,9 @@ async function refreshLocal() {
     $("queue").innerHTML = queueRows(l, queue);
     $("queue-empty").hidden = queue.length > 0;
     const issues = l.issues || [];
-    $("issues-box").hidden = !issues.length;
-    $("issues").innerHTML = issueRows(l, issues);
+    $("issues-box").hidden = !issues.length && !l.desk;
+    $("desk").innerHTML = deskLine(l, issues);
+    $("issues").innerHTML = issues.length ? issueRows(l, issues) : "";
     try { releases = (await api("GET", "/releases")).releases || []; } catch (e) { releases = []; }
     await renderRelease();
     await renderBuild();
@@ -1370,7 +1386,7 @@ document.addEventListener("click", (e) => {
   const b = e.target.closest("button[data-remove]");
   if (b) actLocal("POST", `/builds/${Number(b.dataset.remove)}/cancel`, undefined, projectBase(b.dataset.of));
   const i = e.target.closest("button[data-issue]");
-  if (i) actLocal("POST", `/issues/${Number(i.dataset.issue)}/${i.dataset.do === "stop" ? "stop" : "open"}`);
+  if (i) actLocal("POST", `/issues/${Number(i.dataset.issue)}/stop`);
 });
 $("build-cancel").addEventListener("click", () => { if (shown) actLocal("POST", `/builds/${shown.id}/cancel`); });
 // Run now…, Run JOB… and Re-run… ask first, saying what will run: which jobs,

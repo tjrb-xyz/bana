@@ -15,7 +15,9 @@
 //! by an older bana's daemon) is kept as its error, shown by `bana list`, and
 //! the others run on.
 
-use crate::daemon::{Daemon, Machine, Settings, MACHINE_DIR};
+use crate::daemon::{Daemon, Machine, Settings, Who, MACHINE_DIR};
+use crate::desk;
+use crate::issue::State;
 use crate::upgrade;
 use axum::Router;
 use serde_json::{json, Value};
@@ -63,7 +65,7 @@ pub struct Registry {
     /// The machine's one build slot: the runner has it from picking a build to
     /// its end, and an upgrade while it runs.
     slot: tokio::sync::Mutex<()>,
-    /// The machine's one Claude Code at a time, on an issue; an upgrade has it
+    /// The machine's one issue at a time that Claude works on; an upgrade has it
     /// too, before the slot, as Claude's own rounds need builds.
     turn: Arc<Semaphore>,
 }
@@ -415,6 +417,98 @@ impl Registry {
         rows
     }
 
+    /// Why no issue can be given out now: none waits, or Claude has one.
+    fn no_issue(&self) -> Option<String> {
+        for (_, d) in self.daemons() {
+            if let Some(i) = d.running_issue() {
+                let repo = &d.settings().repo;
+                return Some(format!(
+                    "Claude works on issue #{} of {repo} now.",
+                    i.number
+                ));
+            }
+        }
+        if self.turn.available_permits() == 0 {
+            return Some("bana is busy with an update of itself.".into());
+        }
+        let none = self.daemons().iter().all(|(_, d)| d.next_issue().is_none());
+        none.then(|| "No issue waits for Claude.".into())
+    }
+
+    /// Claude Desktop's scheduled task looks for an issue ([`desk::hook`]):
+    /// `why` there is none for it. Its first look has the projects read
+    /// GitHub's labels at once.
+    pub fn look(&self) -> Result<Value, String> {
+        let first = desk::looked(&self.home).is_none();
+        desk::look(&self.home)?;
+        if first {
+            for (_, d) in self.daemons() {
+                d.poll_now();
+            }
+        }
+        Ok(json!({ "why": self.no_issue() }))
+    }
+
+    /// Gives `who` the issue asked for first on the machine: what Claude is
+    /// told, or `why` there is none. The session that has one gets it again.
+    pub async fn next_issue(&self, who: Who) -> Result<Value, String> {
+        if who.session.is_empty() {
+            return Err("which session of Claude Desktop is this?".into());
+        }
+        if let Some((d, i)) = self.issue_of(&who.session) {
+            if i.state == State::Running {
+                return Ok(d.told(&i));
+            }
+        }
+        let mut late = false;
+        loop {
+            let turn = self.turn.clone().try_acquire_owned();
+            let next = self
+                .daemons()
+                .into_iter()
+                .filter_map(|(_, d)| d.next_issue().map(|(at, n)| (at, n, d)))
+                .min_by_key(|(at, n, _)| (*at, *n));
+            let (Ok(turn), Some((at, n, d))) = (turn, next) else {
+                let why = match late {
+                    true => Some("No issue is left that Claude can work on.".into()),
+                    false => self.no_issue(),
+                };
+                return Ok(json!({ "why": why.unwrap_or("Another session was faster.".into()) }));
+            };
+            if !Daemon::in_time(at, who.since) {
+                return Ok(
+                    json!({"why": "An issue came in after this session began, too late for its settings: the next session takes it."}),
+                );
+            }
+            if let Some(told) = d.start_issue(n, who.clone(), turn).await {
+                return Ok(told);
+            }
+            late = true;
+        }
+    }
+
+    /// Claude stopped in `session` ([`Daemon::finish_issue`]): what to tell the
+    /// owner there.
+    pub async fn finish_issue(
+        &self,
+        session: &str,
+        said: &str,
+        failed: Option<String>,
+    ) -> Result<Option<String>, String> {
+        match self.issue_of(session) {
+            Some((d, i)) => d.finish_issue(i.number, said, failed).await,
+            None => Ok(None),
+        }
+    }
+
+    /// The issue `session` has, or had last, and its project.
+    fn issue_of(&self, session: &str) -> Option<(Daemon, crate::issue::Issue)> {
+        let (dir, i) = desk::find(&self.home, session)?;
+        let mut all = self.daemons().into_iter();
+        let (_, d) = all.find(|(_, d)| d.settings().dir == dir)?;
+        Some((d, i))
+    }
+
     /// Runs the projects' builds one at a time, first in, first out: the
     /// first project in line whose queue may start runs its next build to
     /// its end, while the others' queues say they wait for it.
@@ -571,7 +665,7 @@ impl Registry {
         }
     }
 
-    /// Installs `tag` between two builds, and not while Claude Code works on an
+    /// Installs `tag` between two builds, and not while Claude works on an
     /// issue: takes the build slot (the queue waits, on disk), then runs `bana upgrade`, which restarts this daemon.
     /// Why, when it did not; None when the owner turned it off meanwhile.
     async fn upgrade(&self, tag: &str) -> Option<String> {

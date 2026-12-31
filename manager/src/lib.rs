@@ -16,6 +16,7 @@ pub mod artifacts;
 pub mod computers;
 pub mod daemon;
 pub mod deps;
+pub mod desk;
 pub mod fix;
 pub mod guard;
 pub mod issue;
