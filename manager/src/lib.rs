@@ -13,6 +13,7 @@
 
 pub mod actlog;
 pub mod artifacts;
+pub mod computers;
 pub mod daemon;
 pub mod deps;
 pub mod fix;

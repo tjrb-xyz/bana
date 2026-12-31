@@ -87,6 +87,12 @@ tr.sel td { background: var(--bg); }
 #release-notes, #release-yours-text { width: 100%; min-height: 12em; font: 12.5px/1.45 ui-monospace, "SF Mono", Menlo, monospace; color: var(--ink);
   background: var(--bg); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; resize: vertical; }
 #release-files td:nth-child(2) { white-space: nowrap; text-align: right; }
+.dot.asking { background: var(--idle); }
+#computers-box { min-width: 0; }
+#computers td { padding-right: 16px; } #computers td:last-child { padding-right: 0; }
+#computers .each { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; padding: 1px 0; }
+#computers button { padding: 1px 8px; font-size: 13px; }
+#computers .acts { white-space: nowrap; text-align: right; }
 code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px; background: var(--bg); border-radius: 4px; padding: 1px 4px; }
 </style>
 </head>
@@ -102,6 +108,20 @@ code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12.5px
   <p class="error" id="fatal" hidden></p>
   <p id="upgrade" hidden>bana <a id="upgrade-link" href="#" target="_blank" rel="noopener"></a> is out (this daemon runs <span id="upgrade-runs"></span>): <span id="upgrade-note"></span><span id="upgrade-hand">run <code>bana upgrade</code></span></p>
   <p id="upgraded" hidden></p>
+
+  <section id="computers-box" hidden>
+    <h2>Computers <span class="muted" id="computers-count"></span></h2>
+    <div class="wrap"><table id="computers"></table></div>
+    <p class="muted" id="computers-twice" hidden></p>
+    <p class="error" id="computers-error" role="alert" hidden></p>
+    <details id="computer-add-box"><summary>Add a computer…</summary>
+      <form id="computer-add">
+        <label>ssh to <input id="computer-host" placeholder="you@studio.local" size="24" autocomplete="off" autocapitalize="off" spellcheck="false" required></label>
+        <button class="primary" type="submit">Add</button>
+      </form>
+      <p class="muted">bana's daemon runs there (<code>bana daemon install</code>), and <code>ssh</code> to it works from here with a key, without a password. On a Mac, turn on Remote Login in System Settings › General › Sharing.</p>
+    </details>
+  </section>
 
   <section id="ci" hidden>
     <h2>Local CI</h2>
@@ -1146,6 +1166,81 @@ $("release-dismiss").addEventListener("click", async () => {
   refreshLocal();
 });
 
+// The computers that build: this one, and those added, each asked over ssh by the
+// daemon. A pause or a cancel goes to that computer's own daemon.
+let computers = [], computersBusy = false, computersDrawn = "", computerActs = 0;
+const computerName = (c) => c.machine || c.host;
+function computerRow(c, i, now) {
+  const running = c.queue.find((q) => q.state === "running"), waits = c.queue.filter((q) => q.state !== "running").length;
+  const able = c.projects.filter((p) => !p.error), allPaused = able.length > 0 && able.every((p) => p.paused);
+  const dot = c.state !== "online" ? c.state : running ? "running" : allPaused || !able.length ? "" : "online";
+  const doing = c.state === "asking" ? "asking…"
+    : c.state === "offline" ? `<span class="error">${esc(c.error)}</span>` + (c.seen_at ? `<br><span class="muted">last answered ${esc(ago(now, c.seen_at))}</span>` : "")
+    : (running ? `building ${esc(running.prefix)} <span class="mono">#${Number(running.id)}</span> · ${esc(shortRef(running.ref))}${running.tier ? " · " + esc(running.tier) : ""}
+        <button class="danger" data-computer="${i}" data-do="cancel" data-project="${esc(running.prefix)}" data-build="${Number(running.id)}">Cancel…</button>`
+      : !able.length ? "no projects to build" : allPaused ? "paused" : "idle") + (waits ? `<br><span class="muted">${waits} waiting</span>` : "");
+  const projects = c.projects.map((p) => {
+    const last = p.last ? `<span class="muted">last #${Number(p.last.id)} ${esc(p.last.state)}</span>` : "";
+    if (p.error) return `<div class="each">${esc(p.prefix)} <span class="error">cannot start: ${esc(p.error)}</span></div>`;
+    return `<div class="each">${c.here ? `<a href="#p=${esc(encodeURIComponent(p.prefix))}">${esc(p.prefix)}</a>` : esc(p.prefix)} ${p.paused ? '<span class="chip">paused</span>' : ""}
+      ${last} <button data-computer="${i}" data-do="pause" data-project="${esc(p.prefix)}" data-paused="${p.paused ? "" : "1"}" aria-label="${p.paused ? "Resume" : "Pause"} ${esc(p.prefix)} on ${esc(computerName(c))}">${p.paused ? "Resume" : "Pause"}</button></div>`;
+  }).join("");
+  const all = able.length > 1 ? `<button data-computer="${i}" data-do="pause" data-paused="${allPaused ? "" : "1"}">${allPaused ? "Resume all" : "Pause all"}</button> ` : "";
+  return `<tr><td><span class="dot ${esc(dot)}"></span><strong>${esc(computerName(c))}</strong> ${c.here ? '<span class="chip">this computer</span>' : ""}
+      <br><span class="muted">${[c.here || c.host === c.machine || !c.machine ? "" : esc(c.host), c.version ? "bana " + esc(c.version) : ""].filter(Boolean).join(" · ")}</span></td>
+    <td>${doing}</td><td>${projects || (c.state === "online" ? '<span class="muted">none</span>' : "")}</td>
+    <td class="acts">${all}${c.here ? "" : `<button data-computer="${i}" data-do="remove">Remove…</button>`}</td></tr>`;
+}
+// A project two computers build builds every push twice.
+function builtTwice(all) {
+  const by = new Map();
+  for (const c of all) for (const p of c.projects) if (p.repo && !p.paused && !p.error) by.set(p.repo, [...(by.get(p.repo) || []), computerName(c)]);
+  return [...by].filter(([, on]) => on.length > 1).map(([repo, on]) => `${repo} builds on ${on.join(" and ")}, so each push builds ${on.length === 2 ? "twice" : on.length + " times"}: pause it where it should not.`).join(" ");
+}
+async function refreshComputers() {
+  if (computersBusy || computerActs) return;
+  computersBusy = true;
+  try {
+    const got = await api("GET", "/computers", undefined, "/ci/v1");
+    if (computerActs) return; // a click since: it reads them again
+    computers = got;
+    const n = computers.length, off = computers.filter((c) => c.state === "offline").length;
+    $("computers-count").textContent = n > 1 ? `· ${n - off} of ${n} connected` : "";
+    const html = "<tr><th>Computer</th><th>Doing</th><th>Projects</th><th></th></tr>" + computers.map((c, i) => computerRow(c, i, Date.now() / 1000)).join("");
+    // Only what changed is drawn, so a button keeps the keyboard's focus.
+    if (html !== computersDrawn) { $("computers").innerHTML = html; computersDrawn = html; }
+    show("computers-twice", builtTwice(computers));
+  } catch (e) {
+    if (e.message !== "missing or wrong token") show("computers-error", "Computers: " + e.message);
+  } finally { computersBusy = false; }
+}
+async function actComputer(path, body, button) {
+  computerActs++;
+  if (button) button.disabled = true;
+  let ok = false;
+  try { await api("POST", "/computers" + path, body, "/ci/v1"); show("computers-error", ""); ok = true; } catch (e) { show("computers-error", e.message); }
+  computerActs--;
+  if (button) button.disabled = false;
+  await refreshComputers();
+  if (!body.host) refreshLocal();
+  return ok;
+}
+$("computers").addEventListener("click", (e) => {
+  const b = e.target.closest("button[data-computer]"), c = b && computers[Number(b.dataset.computer)];
+  if (!c) return;
+  const host = c.host, { project, build } = b.dataset;
+  if (b.dataset.do === "pause") actComputer("/pause", { host, paused: !!b.dataset.paused, ...(project ? { project } : {}) }, b);
+  if (b.dataset.do === "cancel" && confirm(`Cancel ${project} #${build} on ${computerName(c)}?`)) actComputer("/cancel", { host, project, build: Number(build) }, b);
+  if (b.dataset.do === "remove" && confirm(`Take ${computerName(c)} off this page? It goes on building as it does now.`)) actComputer("/remove", { host }, b);
+});
+$("computer-add").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const b = e.target.querySelector("button");
+  b.textContent = "Connecting…";
+  if (await actComputer("", { host: $("computer-host").value.trim() }, b)) { $("computer-host").value = ""; $("computer-add-box").open = false; }
+  b.textContent = "Add";
+});
+
 function schedule(ms) { clearTimeout(timer); timer = setTimeout(refreshLocal, ms); }
 
 // The projects: the one in the address, else the one shown, else the one whose
@@ -1397,7 +1492,7 @@ window.addEventListener("hashchange", () => {
   renderRelease(); renderBuild();
   if (local) $("history").innerHTML = historyRows(local);
 });
-document.addEventListener("visibilitychange", () => { if (!document.hidden && daemon) { refreshLocal(); pumpLog(); } });
+document.addEventListener("visibilitychange", () => { if (!document.hidden && daemon) { refreshLocal(); refreshComputers(); pumpLog(); } });
 
 // The pool's sections refresh while open; a daemon's page starts them closed.
 (async () => {
@@ -1409,7 +1504,13 @@ document.addEventListener("visibilitychange", () => { if (!document.hidden && da
   if (daemon) {
     $("ci").hidden = false;
     $("pool-box").open = false;
-    if (token) { refreshLocal(); setInterval(pumpLog, 2000); }
+    if (token) {
+      $("computers-box").hidden = false;
+      refreshLocal();
+      setInterval(pumpLog, 2000);
+      refreshComputers();
+      setInterval(() => { if (!document.hidden) refreshComputers(); }, 3000);
+    }
   }
   if (!token) show("fatal", noToken());
   else if ($("pool-box").open) refresh();

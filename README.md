@@ -73,6 +73,10 @@ than one project the title names the one it is about (`🧱 wid 4m +2`). A left 
 click has a submenu for each project (*Cancel #N*, *Fix #N with Claude…*, *Publish v0.1.0…*, *Pause automatic
 builds*) and *Quit bana*, which stops local CI until the next login.
 
+**Several computers.** The page's *Computers* section shows each computer that builds, this one and those you add over
+ssh: what it builds, what waits, its projects. Pause or resume them there, or cancel the build
+([how](docs/DAEMON.md#computers)).
+
 **The page**, *Local CI*, has a project picker (with two or more projects), the queue, the running build with
 its jobs and live log, and the history. *Run now…* builds a branch at any tier, which is how a nightly runs, all
 of its jobs or one; *Add to queue* builds all of them after what waits. *Pause automatic builds* holds the
