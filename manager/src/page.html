@@ -547,7 +547,7 @@ function filesChip(b) {
   const label = b.files ? `${Number(b.files)} file${b.files > 1 ? "s" : ""}` : "no files";
   return ` <a class="chip${b.files_problem ? " failure" : ""}" href="${esc(at("build=" + Number(b.id)))}"${b.files_problem ? ' title="See the build"' : ""}>${label}</a>`;
 }
-const filesSig = (v) => v ? `${v.files || 0}:${!!v.files_problem}` : "";
+const filesSig = (v) => v ? `${v.files || 0}:${!!v.files_problem}:${!!v.looked}` : "";
 // bana split: a build on the public repository's GitHub Actions, and its run there.
 function remoteChip(b) {
   const r = b.remote;
@@ -638,7 +638,7 @@ async function renderBuild() {
   // Only a failure: a cancelled, timed-out or never-started build says nothing to fix.
   $("build-fix").hidden = v.state !== "failure";
   renderFix(id, v);
-  renderFiles(id, d.dist);
+  renderFiles(id, d.dist, d.built);
 
   // The job asked for; else a finished build's failed job opens.
   const failed = !running && (v.jobs || []).find((j) => j.state === "failure");
@@ -677,14 +677,20 @@ async function renderBuild() {
 // What a green build's jobs uploaded (dist/), each to download, and the command that
 // installs them here: bana install <id> runs the project's installer in a terminal,
 // where its hook can ask and use sudo. The page installs nothing itself.
-function renderFiles(id, dist) {
-  const files = dist && !dist.removed ? dist.files || [] : [];
-  $("files").hidden = !dist;
-  if (!dist) return;
-  $("files-note").textContent = dist.removed ? "removed a week after the build" : "kept a week, and the newest of each branch and tier while the branch is there";
-  show("files-problem", dist.problem ? "Not collected: " + dist.problem : "");
+// Without uploads, what its jobs made (built/): each to download, none a release's.
+function renderFiles(id, dist, built) {
+  const there = (x) => x && !x.removed ? x.files || [] : [];
+  const files = there(dist), own = there(built).filter((f) => !files.some((g) => g.name === f.name));
+  const removed = (dist && dist.removed) || (built && built.removed);
+  $("files").hidden = !dist && !built;
+  if (!dist && !built) return;
+  $("files-note").textContent = files.length || own.length ? "kept a week, and the newest of each branch and tier while the branch is there"
+    : removed ? "removed a week after the build"
+    : built && !built.problem ? "none: its jobs passed, but made no program, package or web app" : "";
+  const problem = (dist && dist.problem) || (built && built.problem);
+  show("files-problem", problem ? "Not collected: " + problem : "");
   const size = (n) => n < 1024 ? `${n} B` : n < 1048576 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1048576).toFixed(1)} MB`;
-  $("files-table").replaceChildren(...files.map((f) => {
+  $("files-table").replaceChildren(...files.concat(own).map((f) => {
     const tr = document.createElement("tr");
     const b = text("button", "Download");
     b.type = "button";
@@ -692,7 +698,7 @@ function renderFiles(id, dist) {
     const td = document.createElement("td");
     td.append(b);
     tr.append(text("td", f.name, "mono"), text("td", size(Number(f.bytes) || 0)),
-      text("td", f.platform || (f.release ? "" : "not in a release"), "muted"), td);
+      text("td", f.platform || (f.release || own.includes(f) ? "" : "not in a release"), "muted"), td);
     return tr;
   }));
   const installer = files.some((f) => f.name === "install.sh");

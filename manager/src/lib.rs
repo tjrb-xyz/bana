@@ -20,6 +20,7 @@ pub mod guard;
 pub mod issue;
 pub mod mcp;
 pub mod notes;
+pub mod outputs;
 pub mod package;
 pub mod registry;
 pub mod release;

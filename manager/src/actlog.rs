@@ -1068,6 +1068,9 @@ pub struct BuildView {
     /// Its files were refused, or have no installer.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub files_problem: bool,
+    /// bana looked for what its jobs made ([`crate::outputs`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub looked: bool,
     /// It runs, or ran, on a public repository's GitHub Actions (`bana split`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub remote: Option<Remote>,

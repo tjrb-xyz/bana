@@ -59,7 +59,10 @@
 //!   `event.json`, `act.jsonl` (act's lines, and bana's), `artifacts/`, and
 //!   `secrets` (0600) while act runs; after a green build, `dist/`: what its
 //!   jobs uploaded ([`crate::artifacts`]) with the project's installer, and
-//!   `package/<tag>/`: a release's package;
+//!   `package/<tag>/`: a release's package. `workflow/` is the workflow act
+//!   runs, with bana's step in each job, `out/` where those steps put what
+//!   the jobs made, and `built/` what a green build keeps of it
+//!   ([`crate::outputs`]);
 //! - `act-cache/`: act's action cache;
 //! - `daemon.lock`: locked (flock) while a daemon runs here;
 //! - `vars`: optional, the owner's `KEY=value` lines for `vars.*`;
@@ -714,7 +717,8 @@ impl Settings {
 
     /// act's options for a build (after `bana ci … --`): no input from the pushed
     /// tree but the workflow, bana's secrets, and a label on every container.
-    fn act_flags(&self, id: u64, port: u16) -> Vec<String> {
+    /// `out`: the directory bound into its containers ([`crate::outputs`]).
+    fn act_flags(&self, id: u64, port: u16, out: Option<&Path>) -> Vec<String> {
         let vars = self.dir.join("vars");
         let vars = if vars.is_file() {
             vars.to_string_lossy().into_owned()
@@ -722,6 +726,12 @@ impl Settings {
             "/dev/null".into()
         };
         let cache = self.dir.join("act-cache").to_string_lossy().into_owned();
+        // act splits these as a shell does. (lib/act.sh's act_sd reads the label.)
+        let mut options = format!("--container-options=--label {LABEL}={}", self.prefix);
+        if let Some(out) = out {
+            let out = out.to_string_lossy().replace('\'', r"'\''");
+            options.push_str(&format!(" --volume '{out}:{out}'"));
+        }
         [
             "--json",
             "--rm",
@@ -736,7 +746,7 @@ impl Settings {
             "/dev/null",
             "--container-daemon-socket",
             "-",
-            &format!("--container-options=--label {LABEL}={}", self.prefix),
+            &options,
             "--artifact-server-path",
             "artifacts",
             "--artifact-server-port",
@@ -976,6 +986,11 @@ pub struct Record {
     /// What a green build's jobs uploaded, in `dist/`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dist: Option<Dist>,
+    /// What a green build's jobs made, in `built/` ([`crate::outputs`]): no
+    /// files when they made none; none when bana did not look, or the
+    /// workflow uploads its own programs or packages.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub built: Option<Dist>,
     /// It built on `bana split`'s public repository: the run, from the
     /// builder's `remote.json`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1358,13 +1373,21 @@ impl Daemon {
         Some(v)
     }
 
-    /// A file of build `id`'s dist/, when its record lists it and it is
+    /// A file of build `id`'s dist/ or built/, when its record lists it and it is
     /// still there; none for anything else.
     pub fn file(&self, id: u64, name: &str) -> Option<PathBuf> {
         let inner = self.0.lock();
-        let dist = inner.records.get(&id)?.dist.as_ref()?;
-        dist.available().iter().find(|f| f.name == name)?;
-        let path = self.0.build_dir(id).join("dist").join(name);
+        let rec = inner.records.get(&id)?;
+        let has = |d: &Option<Dist>| {
+            d.as_ref()
+                .is_some_and(|d| d.available().iter().any(|f| f.name == name))
+        };
+        let of = match () {
+            _ if has(&rec.dist) => "dist",
+            _ if has(&rec.built) => "built",
+            _ => return None,
+        };
+        let path = self.0.build_dir(id).join(of).join(name);
         let meta = std::fs::symlink_metadata(&path).ok()?;
         meta.file_type().is_file().then_some(path)
     }
@@ -2656,8 +2679,16 @@ impl Shared {
                 .unwrap_or_default(),
             jobs: b.chips(),
             tests: crate::report::chip(&r.standards),
-            files: r.dist.as_ref().map_or(0, |d| d.available().len()),
-            files_problem: r.dist.as_ref().is_some_and(|d| d.problem.is_some()),
+            files: [&r.dist, &r.built]
+                .into_iter()
+                .flatten()
+                .map(|d| d.available().len())
+                .sum(),
+            files_problem: [&r.dist, &r.built]
+                .into_iter()
+                .flatten()
+                .any(|d| d.problem.is_some()),
+            looked: r.built.is_some(),
             remote: r.remote.clone(),
         }
     }
@@ -4893,7 +4924,7 @@ impl Shared {
     ) {
         let s = &self.settings;
         let dir = self.build_dir(id);
-        let (tier, job, is_round, split_env) = {
+        let (tier, job, is_round, split_env, whole) = {
             let mut inner = self.lock();
             let inner = &mut *inner;
             let Some(rec) = inner.records.get_mut(&id) else {
@@ -4931,10 +4962,13 @@ impl Shared {
             let tier = rec.request.tier.clone();
             let job = rec.request.job.clone();
             let is_round = rec.request.is_fix();
+            let whole = rec.request.is_whole() && split_env.is_empty();
             self.publish(inner);
-            (tier, job, is_round, split_env)
+            (tier, job, is_round, split_env, whole)
         };
         let remote = !split_env.is_empty();
+        // The workflow with bana's step in each job, which keeps what it made.
+        let outputs = if whole { self.outputs(id).await } else { None };
         self.post.notify_one();
 
         let port = free_port().unwrap_or(34567);
@@ -4946,8 +4980,11 @@ impl Shared {
         if let Some(job) = job.as_deref().filter(|j| *j != rounds::ALL) {
             cmd.args(["-j", job]);
         }
-        cmd.args(["--event", "event.json", "--"])
-            .args(s.act_flags(id, port));
+        cmd.args(["--event", "event.json", "--"]).args(s.act_flags(
+            id,
+            port,
+            outputs.as_ref().map(|(_, out)| out.as_path()),
+        ));
         // A round runs Claude's code: without a token, act does not fetch
         // actions either, and uses those the daemon's builds cached.
         if is_round && s.fix_token == JobToken::Empty {
@@ -4956,6 +4993,9 @@ impl Shared {
         cmd.env_clear().envs(s.child_env(id)).envs(split_env);
         if is_round {
             cmd.env("BANA_ROUND_CONF", dir.join("round.conf"));
+        }
+        if let Some((workflow, _)) = &outputs {
+            cmd.env("BANA_BUILD_WORKFLOW", workflow);
         }
         cmd.current_dir(&dir)
             .stdin(Stdio::null())
@@ -5138,6 +5178,7 @@ impl Shared {
         // and the installer is made from this one's bana.conf.
         if green {
             self.collect(id).await;
+            self.keep_built(id).await;
         } else if self
             .lock()
             .records
@@ -5148,6 +5189,7 @@ impl Shared {
             // neither is ever collected.
             let _ = std::fs::remove_dir_all(dir.join("artifacts"));
         }
+        let _ = std::fs::remove_dir_all(dir.join("out"));
         self.write_report(id).await;
         if remote {
             self.comment(id).await;
@@ -5237,6 +5279,106 @@ impl Shared {
         let mut inner = self.lock();
         if let Some(rec) = inner.records.get_mut(&id) {
             rec.dist = Some(dist);
+            self.save(rec);
+        }
+        self.publish(&inner);
+    }
+
+    /// The workflow build `id` runs, `workflow/<its name>`, with bana's step in
+    /// each job, and the directory those put their files in. None when bana
+    /// cannot add it, or act does not list the same jobs in it: the build then
+    /// runs its workflow as it is.
+    async fn outputs(&self, id: u64) -> Option<(PathBuf, PathBuf)> {
+        let s = &self.settings;
+        // Absolute, as containers have it.
+        let dir = std::fs::canonicalize(self.build_dir(id)).ok()?;
+        let (out, to) = (dir.join("out"), dir.join("workflow"));
+        // A volume's own separator.
+        if out.to_str()?.contains(':') {
+            return None;
+        }
+        let from = self.src().join(".github/workflows").join(&s.workflow);
+        let project = s.repo.rsplit('/').next().unwrap_or(&s.prefix);
+        let text = crate::outputs::with_step(&std::fs::read_to_string(from).ok()?, &out, project)?;
+        for d in [&out, &to] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).ok()?;
+        }
+        let path = to.join(&s.workflow);
+        std::fs::write(&path, text).ok()?;
+        let list = Command::new(&s.bash)
+            .arg(&s.script)
+            .args(["ci", "--list"])
+            .env_clear()
+            .envs(s.child_env(id))
+            .env("BANA_BUILD_WORKFLOW", &path)
+            .current_dir(&dir)
+            .stdin(Stdio::null())
+            .kill_on_drop(true)
+            .output();
+        let same = match tokio::time::timeout(Duration::from_secs(60), list).await {
+            Ok(Ok(o)) => {
+                // The jobs alone: act lists a stage's in any order, and may say
+                // more (an empty line, once, with a notice of a newer act).
+                let jobs = |text: &str| {
+                    let mut l = actlog::parse_list(text);
+                    l.sort();
+                    l
+                };
+                let was = std::fs::read_to_string(dir.join("jobs.txt")).unwrap_or_default();
+                o.status.success() && jobs(&was) == jobs(&String::from_utf8_lossy(&o.stdout))
+            }
+            _ => false,
+        };
+        if !same {
+            eprintln!("bana daemon: build {id}: runs its workflow without bana's step");
+            let _ = std::fs::remove_dir_all(&out);
+            return None;
+        }
+        Some((path, out))
+    }
+
+    /// What a green build's jobs made into its `built/`, unless the workflow
+    /// uploads programs or packages of its own. Never changes its result.
+    async fn keep_built(&self, id: u64) {
+        let dir = self.build_dir(id);
+        if !dir.join("out").is_dir() {
+            return;
+        }
+        let own = self.lock().records.get(&id).is_some_and(|r| {
+            let d = r.dist.as_ref();
+            d.is_some_and(|d| d.files.iter().any(|f| crate::outputs::is_binary(&f.name)))
+        });
+        if own {
+            return;
+        }
+        let got = tokio::task::spawn_blocking(move || crate::outputs::collect(&dir))
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        let built = match got {
+            Ok(files) => Dist {
+                files: files
+                    .into_iter()
+                    .map(|(name, bytes)| DistEntry {
+                        platform: crate::artifacts::platform(&name),
+                        name,
+                        bytes,
+                        release: false,
+                    })
+                    .collect(),
+                ..Dist::default()
+            },
+            Err(e) => {
+                eprintln!("bana daemon: build {id}: what its jobs made: {e}");
+                Dist {
+                    problem: Some(e),
+                    ..Dist::default()
+                }
+            }
+        };
+        let mut inner = self.lock();
+        if let Some(rec) = inner.records.get_mut(&id) {
+            rec.built = Some(built);
             self.save(rec);
         }
         self.publish(&inner);
@@ -5743,10 +5885,17 @@ impl Shared {
             let _ = std::fs::remove_dir_all(dir.join("artifacts"));
             let _ = std::fs::remove_dir_all(dir.join("dist"));
             let _ = std::fs::remove_dir_all(dir.join("package"));
-            if let Some(d) = inner.records.get_mut(&id).and_then(|r| r.dist.as_mut()) {
-                if !d.removed && !d.files.is_empty() {
-                    d.removed = true;
-                    let rec = &inner.records[&id];
+            let _ = std::fs::remove_dir_all(dir.join("built"));
+            let _ = std::fs::remove_dir_all(dir.join("out"));
+            if let Some(rec) = inner.records.get_mut(&id) {
+                let mut gone = false;
+                for d in [&mut rec.dist, &mut rec.built].into_iter().flatten() {
+                    if !d.removed && !d.files.is_empty() {
+                        d.removed = true;
+                        gone = true;
+                    }
+                }
+                if gone {
                     self.save(rec);
                 }
             }
@@ -5757,8 +5906,8 @@ impl Shared {
 
 /// The builds whose files are kept past the week: the newest that can be
 /// installed (its installer made, no problem) of each branch (or tag) and
-/// tier, while the branch is there, so the latest nightly of main can always
-/// be installed.
+/// tier, and the newest whose jobs' own files bana kept, while the branch is
+/// there, so the latest nightly of main can always be installed.
 fn kept_files(records: &BTreeMap<u64, Record>, heads: &Heads) -> BTreeSet<u64> {
     let mut seen = BTreeSet::new();
     let mut keep = BTreeSet::new();
@@ -5770,8 +5919,11 @@ fn kept_files(records: &BTreeMap<u64, Record>, heads: &Heads) -> BTreeSet<u64> {
                     .any(|f| f.name == "install.sh" || f.name == "install.ps1")
         });
         let key = (r.request.git_ref.as_str(), r.request.tier.as_str());
-        if has && heads.contains_key(&r.request.git_ref) && seen.insert(key) {
-            keep.insert(r.request.id);
+        let built = r.built.as_ref().is_some_and(|d| !d.available().is_empty());
+        for (what, has) in [("dist", has), ("built", built)] {
+            if has && heads.contains_key(&r.request.git_ref) && seen.insert((what, key)) {
+                keep.insert(r.request.id);
+            }
         }
     }
     keep
@@ -6445,6 +6597,8 @@ shift
 f=$(cat "$BANA_PROJECT_ROOT/fixture")
 if [[ $1 == --list ]]; then
   grep -v '^time=' "$fx/$f.list"
+  # act's notice of a newer version leaves an empty line, the first time only.
+  [[ -n ${BANA_BUILD_WORKFLOW:-} ]] || echo
   grep '^time=' "$fx/$f.list" >&2
   exit 0
 fi
@@ -6485,6 +6639,11 @@ if [[ $f == files || -e $ctl/artifacts ]]; then
 elif [[ $f == plain ]]; then
   mkdir -p "artifacts/$b"
   cp -R "$fx/../artifacts/plain/artifacts/12/." "artifacts/$b/"
+fi
+# bana's step in each job, when the daemon added it: `builds` says what it keeps.
+if [[ -n ${BANA_BUILD_WORKFLOW:-} && -e $ctl/builds ]]; then
+  cp "$BANA_BUILD_WORKFLOW" "$ctl/workflow.$b"
+  for x in $(cat "$ctl/builds"); do echo "$x" >"out/$x"; done
 fi
 case $f in fail | syntax) exit 1 ;; esac
 exit 0
@@ -6938,7 +7097,7 @@ exec git \"$@\"
         );
         assert_eq!(child.get("LANG").map(String::as_str), Some("C"));
         assert!(!child.contains_key("GITHUB_TOKEN"), "{child:?}");
-        let flags = s.act_flags(7, 4242).join(" ");
+        let flags = s.act_flags(7, 4242, None).join(" ");
         assert!(
             flags.contains("--container-options=--label xyz.tjrb.bana=wid")
                 && flags.contains("--artifact-server-port 4242")
@@ -7504,6 +7663,85 @@ exec git \"$@\"
             "{md}"
         );
         assert_eq!(read(2, "report.md"), md);
+        d.shutdown().await;
+        p.remove();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_green_build_keeps_what_its_jobs_made() {
+        let p = Project::new("built");
+        let d = start(&p, "").await;
+        let wf = p.work.join(".github/workflows/ci.yml");
+        let jobs = "on: workflow_dispatch\njobs:\n  a:\n    steps:\n      - run: make\n";
+        let push = |fixture: &str, message: &str| {
+            p.commit(fixture, message);
+            std::fs::write(&wf, jobs).unwrap();
+            git(&p.work, &["commit", "-q", "-am", "jobs"]);
+            p.push("main");
+        };
+        let names = |d: &Option<Dist>| -> Option<Vec<String>> {
+            let d = d.as_ref()?;
+            Some(d.available().iter().map(|f| f.name.clone()).collect())
+        };
+        let tar = "wid-linux-x64.tar.gz";
+        std::fs::write(p.flag("builds"), tar).unwrap();
+        push("pass", "builds");
+        poll(&d).await;
+        let rec = finished(&d, 1).await;
+        // Its own files: not the workflow's uploads, so not a release's.
+        assert_eq!(rec.dist, None);
+        assert_eq!(names(&rec.built).unwrap(), [tar]);
+        let f = &rec.built.as_ref().unwrap().files[0];
+        assert_eq!(
+            (f.platform.as_deref(), f.release),
+            (Some("linux-x64"), false)
+        );
+        let dir = p.dir.join("builds/1");
+        assert_eq!(d.file(1, tar), Some(dir.join("built").join(tar)));
+        assert_eq!(d.file(1, "../build.json"), None);
+        assert_eq!(d.builds(None, 1)[0].files, 1);
+        assert!(!dir.join("out").exists() && !p.flag("installer.1").exists());
+        assert!(p.read("workflow.1").contains(crate::outputs::STEP));
+        let out = std::fs::canonicalize(&dir).unwrap().join("out");
+        let volume = format!(" --volume '{o}:{o}'", o = out.display());
+        assert!(p.read("argv.1").contains(&volume), "{}", p.read("argv.1"));
+
+        // Nothing made: it says so (an empty list), and is no release's lack.
+        std::fs::write(p.flag("builds"), "").unwrap();
+        push("pass", "tests only");
+        poll(&d).await;
+        let rec = finished(&d, 2).await;
+        assert_eq!(names(&rec.built).unwrap(), Vec::<String>::new());
+        assert_eq!(releasable(&rec), Ok(()));
+
+        // A build that fails keeps nothing.
+        std::fs::write(p.flag("builds"), tar).unwrap();
+        push("fail", "fails");
+        poll(&d).await;
+        let rec = finished(&d, 3).await;
+        assert_eq!((rec.build.state, rec.built), (BuildState::Failure, None));
+        assert!(!p.dir.join("builds/3/out").exists());
+
+        // The workflow uploads its own packages: those, alone.
+        push("files", "uploads");
+        poll(&d).await;
+        let rec = finished(&d, 4).await;
+        assert!(rec.dist.is_some() && rec.built.is_none());
+
+        // The branch's newest are kept past the week; the others go.
+        push("pass", "builds again");
+        poll(&d).await;
+        finished(&d, 5).await;
+        {
+            let mut inner = d.0.lock();
+            for r in inner.records.values_mut() {
+                r.build.ended_at = Some(1);
+            }
+            d.0.prune(&mut inner);
+        }
+        assert!(!dir.join("built").exists() && p.dir.join("builds/5/built").exists());
+        assert_eq!(d.file(1, tar), None);
+        assert!(d.0.lock().records[&1].built.as_ref().unwrap().removed);
         d.shutdown().await;
         p.remove();
     }

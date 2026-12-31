@@ -374,7 +374,29 @@ once it has one, stays. A line of the build's that is an object with a key `bana
 
 ## A build's files
 
-After a green build (not a fix round), the daemon collects what its jobs uploaded with
+**What the jobs made**, with nothing to set up. In a build of the whole workflow, bana adds a last step to each
+job, *bana: keep what this job built*, and a green build keeps what it finds in the job's workspace, in
+`builds/<id>/built/`:
+
+- programs (files that run, not scripts), in one archive a job, `NAME-<os>-<cpu>.tar.gz`; those of a Rust debug
+  build alone as `NAME-debug-<os>-<cpu>.tar.gz`. A job that only ran `cargo test` gets a `cargo build` for its
+  program, whose dependencies the tests compiled already;
+- Mac apps (`.app`, as an archive) and packages: `.dmg`, `.pkg`, `.deb`, `.rpm`, `.AppImage`, `.msi`, `.exe`, `.apk`,
+  `.aab`, `.ipa`, `.whl`, `.jar`, `.vsix`, and a `dist/`'s `.tar.gz` and `.zip`;
+- web apps and libraries: a `dist/` or `.output/` beside a `package.json`, or a `build/` or `out/` with an
+  `index.html`, as `NAME-dist.tar.gz`.
+
+Files that are committed, dependencies (`node_modules`, `vendor`), compilers' own files, plain libraries and
+anything over 1 GiB are left out. When no job made any, the page says so. The step never fails its job, takes ten
+minutes at most, and is not in the CI report. The repository's workflow is not changed: act runs a copy,
+`builds/<id>/workflow/`. These jobs keep nothing: those with a `container:` of their own, those that need systemd,
+and those whose steps are not a plain list. Neither does a one-job build, a fix's round, or a build of `bana split`.
+
+These files are to try a build, never a release's: bana makes [releases](#releases) from what the workflow uploads.
+When it uploads programs or packages, the build has those, and not what bana found. A Mac stops a downloaded
+program that is not notarized: `xattr -d com.apple.quarantine FILE` lets it run.
+
+**What the workflow uploads.** After a green build (not a fix round), the daemon collects what its jobs uploaded with
 `actions/upload-artifact@v4` into `builds/<id>/dist/`. act keeps each upload as one zip,
 `artifacts/<id>/<name>/<name>.zip`, from anyone who reaches its artifact server, and keeps only the last of two
 uploads of one name. So a zip is taken only when exactly one upload step says it uploaded it: its `artifact-id`
@@ -396,7 +418,7 @@ section lists what each upload gave. A problem never changes the build's result 
 use sudo. The page does not install anything itself.
 
 Kept: the newest build with files of each branch and tier while the branch exists, which the 100 builds do not
-count. The rest go a week after the build: its `artifacts/` and `dist/`. A failed build's uploads stay where act
+count. The rest go a week after the build: its `artifacts/`, `dist/` and `built/`. A failed build's uploads stay where act
 put them, for that week; a fix round's go when it ends.
 
 ## Releases
@@ -718,7 +740,7 @@ Logs stay on the machine.
 | `~/.bana/<prefix>/daemon/settings` | the project's settings, from bana.conf: while it is there, the project is added |
 | `~/.bana/<prefix>/daemon/paused` | there while the project is paused |
 | `~/.bana/<prefix>/src/` | the daemon's clone |
-| `~/.bana/<prefix>/builds/<id>/` | each build: `build.json`, `act.jsonl` (act's log), `systemd.log` (the act in each systemd container, all of it), `event.json`, `results.jsonl` and `report.md` (the CI report), `artifacts/` (act's), `dist/` (a green build's files and installer), `package/<tag>/` (a release's package) |
+| `~/.bana/<prefix>/builds/<id>/` | each build: `build.json`, `act.jsonl` (act's log), `systemd.log` (the act in each systemd container, all of it), `event.json`, `results.jsonl` and `report.md` (the CI report), `artifacts/` (act's), `dist/` (a green build's files and installer), `built/` (what its jobs made), `workflow/` (what act ran), `package/<tag>/` (a release's package) |
 | `~/.bana/<prefix>/act-cache/` | act's actions, and the macOS jobs' copies while they run |
 | `~/.bana/<prefix>/releases/` | each release: `<tag>.json`, `<tag>.log` (what gh said when it was published) and `<tag>.notes.md` (what went on GitHub) |
 | `~/.bana/<prefix>/fix/` | *Fix with Claude* and `bana fix`: each fix's worktree, and beside it `<sha7>.d/` with its brief and `rounds.json` ([FIX.md](FIX.md)); `issue-12` and `issue-12.d/` for [an issue](ISSUES.md) |

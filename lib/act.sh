@@ -137,7 +137,7 @@ act_lock() { # LABEL
 
 act_main() {
   local tier='' x64='' list='' dry='' event='' secrets='' remote='' verbose='' locked jobs=() pass=() args=() extra=()
-  local wf root here tiers image arch net i o dc all=()
+  local wf own_wf root here tiers image arch net i o dc all=()
   while (($#)); do
     case $1 in
     -j | --job) jobs=(-j "${2:?-j JOB}"); shift ;;
@@ -164,9 +164,12 @@ act_main() {
   # Neither reaches act's jobs: a job's own bana works on the job's checkout.
   locked=${BANA_ACT_LOCKED:-}
   round_conf=${BANA_ROUND_CONF:-}
-  unset BANA_PROJECT_ROOT BANA_ACT_LOCKED BANA_ROUND_CONF
   wf=$root/.github/workflows/$(conf workflow ci.yml)
   [[ -f $wf ]] || die "No workflow $wf (bana.conf: workflow)"
+  # The daemon's copy of it, with bana's step in each job (manager/src/outputs.rs).
+  own_wf=$wf
+  [[ -z ${BANA_BUILD_WORKFLOW:-} ]] || wf=$BANA_BUILD_WORKFLOW
+  unset BANA_PROJECT_ROOT BANA_ACT_LOCKED BANA_ROUND_CONF BANA_BUILD_WORKFLOW
   if [[ -n $list ]]; then
     exec act -l -C "$root" -W "$wf"
   fi
@@ -302,7 +305,7 @@ act_main() {
 act_sd() {
   local l v i a o=() again=' ' keep=' '
   sysd_docker=(docker) sysd_act=(act)
-  sd_image=$image sd_arch=$arch sd_net=$net sd_root=$root sd_wf=$wf sd_life=1 sd_label='' sd_bin=''
+  sd_image=$image sd_arch=$arch sd_net=$net sd_root=$root sd_wf=$own_wf sd_life=1 sd_label='' sd_bin=''
   sd_stop='' sd_live='' sd_cache=${XDG_CACHE_HOME:-$HOME/.cache}/act sd_art='' act_sdtmp=''
   o=(${extra[@]+"${extra[@]}"} ${pass[@]+"${pass[@]}"})
   for ((i = 0; i < ${#o[@]}; i++)); do
@@ -330,7 +333,7 @@ act_sd() {
   [[ -z $sd_art || $sd_art == /* ]] || sd_art=$here/$sd_art
   if [[ $locked == 1 ]]; then
     for a in ${pass[@]+"${pass[@]}"}; do
-      case $a in "--container-options=--label xyz.tjrb.bana="*) v=${a#*xyz.tjrb.bana=} ;; *) continue ;; esac
+      case $a in "--container-options=--label xyz.tjrb.bana="*) v=${a#*xyz.tjrb.bana=} v=${v%% *} ;; *) continue ;; esac
       [[ ! $v =~ ^[a-z0-9-]+$ ]] || sd_label=$v
     done
     sd_log=$here/systemd.log
@@ -418,9 +421,11 @@ act_relay() {
 # Its EXIT trap (act_exit) removes the container, then frees the lock when it is this shell's.
 # Uses act_main's locals.
 act_both() { # ACT-ARGUMENT...
-  local mode=text a m st=0 rc=0
+  local mode=text a i m st=0 rc=0
   for a in "$@"; do case $a in --json | --json=[1tT]*) mode=json ;; esac; done
   act_stop='' act_child='' act_sd_on='' sd_stop='' sd_live='' sd_args=("$@")
+  # A systemd container has the checkout, so its act runs the project's own workflow there.
+  for ((i = 0; i < ${#sd_args[@]}; i++)); do [[ ${sd_args[i]} != "$wf" ]] || sd_args[i]=$own_wf; done
   trap act_exit EXIT
   trap act_forward INT TERM HUP
   mkdir -p "${sd_log%/*}"

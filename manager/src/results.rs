@@ -866,6 +866,8 @@ impl Folder {
                 steps: j
                     .steps
                     .iter()
+                    // bana's own step is no check of the project's.
+                    .filter(|s| s.name != crate::outputs::STEP)
                     .filter_map(|s| {
                         let k = (j.key.clone(), s.stage.clone(), s.id.clone());
                         let o = out.remove(&k).unwrap_or_default();

@@ -221,6 +221,8 @@ hold:host)
   n=0
   while [ -e "$(cat ci/hold)" ] && [ $n -lt 600 ]; do sleep 1; n=$((n + 1)); done ;;
 esac
+# A program, which nothing uploads: bana keeps it.
+if [ "$1" = linux ]; then mkdir -p made && cp /bin/ls made/wid-tool && chmod 755 made/wid-tool; fi
 echo "$1: done ($mode)"
 EOF
 cat >ci/cargo-test.txt <<'EOF'
@@ -510,6 +512,12 @@ check "pass: the report's meta line, with act's version" bash -c "[[ '$(sed -n 3
 check "pass: every check of work passed" same "$(report_row "$id" work)" "| work | 100% (3/3) | — | |"
 check "pass: a job not run is no pass" same "$(report_row "$id" '\*\*all\*\*')" "| **all** | 100% (7/7) | — | 1 |"
 check "pass: and says why" has "$d/builds/$id/report.md" "- never: skipped"
+f=wid-tool-$(case $os in Darwin) echo macos ;; *) echo linux ;; esac)-$(case $(uname -m) in arm64 | aarch64) echo arm64 ;; *) echo x64 ;; esac).tar.gz
+check "pass: the program a job made is the build's file, though nothing uploaded it" same \
+  "$(api "/builds/$id" | jq_ '" ".join(x["name"] for x in j["built"]["files"])')" "$f"
+api "/builds/$id/files/$f" -o "$T/tool.tar.gz" && mkdir -p "$T/tool" && tar -xzf "$T/tool.tar.gz" -C "$T/tool"
+check "pass: downloaded, it runs" "$T/tool/wid-tool" -d /
+check "pass: bana's step leaves nothing else in the build" test ! -e "$d/builds/$id/out"
 clean pass
 
 # ---- 2. a push that fails -----------------------------------------------------------------
@@ -521,6 +529,7 @@ until_ok 60 "the daemon idle" idle
 id=$(builds_of "$b" | tail -n 1 | cut -d'|' -f1)
 echo "   build #$id: $(state_of "$b") in $(($(date +%s) - s)) s"
 check "fail: the build failed" same "$(state_of "$b")" failure
+check "fail: it keeps no files" same "$(api "/builds/$id" | jq_ 'j.get("built")')" ""
 check "fail: bana pending first" same "$(posts "$b" | head -n 1 | cut -d'|' -f1-2)" "bana|pending"
 check "fail: bana failure, naming the job and step" bash -c "[[ '$(last "$b" bana)' == 'failure|broken failed at \"test\" · '* ]]" ||
   echo "  got: $(last "$b" bana)" >&2
@@ -879,6 +888,7 @@ check "files: the zips act kept are gone" test ! -e "$d/builds/$id/artifacts/$id
 check "files: the build lists them" same \
   "$(api "/builds/$id" | jq_ '" ".join("%s:%s" % (f["name"], f.get("platform") or "") for f in j["dist"]["files"])')" \
   "SHA256SUMS: demo-$pos-arm64.tar.gz:$pos-arm64 demo-$pos-x64.tar.gz:$pos-x64 install.sh:"
+check "files: its own packages, and none that bana found" same "$(api "/builds/$id" | jq_ 'j.get("built")')" ""
 check "files: without a problem" same "$(api "/builds/$id" | jq_ 'j["dist"].get("problem")')" ""
 check "files: the history counts them" same "$(api /builds | jq_ '[b.get("files") for b in j["builds"] if b["id"] == '"$id"'][0]')" 4
 check "files: a download is the file" cmp -s <(api "/builds/$id/files/demo-$pos-x64.tar.gz") "$dist/demo-$pos-x64.tar.gz"
